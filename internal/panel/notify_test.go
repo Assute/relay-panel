@@ -191,3 +191,35 @@ func TestRuleStatsStoredNotPersisted(t *testing.T) {
 		t.Fatalf("规则速率没存进去: %+v", n.RuleStats)
 	}
 }
+
+// 重置时刻按北京时间、每月 1 号 00:00
+func TestNextCycleStart(t *testing.T) {
+	// 北京 11 月 25 日 -> 下一次是 12 月 1 日 0 点
+	anchor := time.Date(2026, 11, 25, 15, 30, 0, 0, cycleZone)
+	next := nextCycleStart(anchor, 1)
+	want := time.Date(2026, 12, 1, 0, 0, 0, 0, cycleZone)
+	if !next.Equal(want) {
+		t.Fatalf("应为 %s，实际 %s", want, next)
+	}
+
+	// 已经过了 0 点（比如 00:05），下一次要跳到下个月
+	justAfter := time.Date(2026, 12, 1, 0, 5, 0, 0, cycleZone)
+	next = nextCycleStart(justAfter, 1)
+	want = time.Date(2027, 1, 1, 0, 0, 0, 0, cycleZone)
+	if !next.Equal(want) {
+		t.Fatalf("过了 0 点应跳下月：期望 %s，实际 %s", want, next)
+	}
+
+	// 小鸡本机走 UTC 也要算对：UTC 12/1 00:00 = 北京 12/1 08:00
+	utcAnchor := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	next = nextCycleStart(utcAnchor, 1)
+	want = time.Date(2027, 1, 1, 0, 0, 0, 0, cycleZone)
+	if !next.Equal(want) {
+		t.Fatalf("UTC 服务器上应按北京时间算：期望 %s，实际 %s", want, next)
+	}
+
+	// 没填就当 1 号
+	if got := nextCycleStart(anchor, 0); !got.Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, cycleZone)) {
+		t.Fatalf("resetDay=0 应当 1 号，实际 %s", got)
+	}
+}

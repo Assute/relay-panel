@@ -1257,8 +1257,10 @@ function dlgGroup(isNew, gid){
       填一个<b>境内</b>地址（比如国内 CDN 的 80 端口）就能当「IP 是否被墙」的探针：<br>
       被封的 IP 到境内通常双向不通，拨号会超时。<br>
       留空就用内置默认目标 gd-cu-v4.ip.zstaticcdn.com:80，不用配。</div>
-    <label>流量重置日（每月几号）</label>
+    <label>流量重置日（每月几号 0 点，北京时间）</label>
     <input id="f_reset" type="number" min="1" max="28" value="${g?g.reset_day:1}">
+    <div class="hint">到点自动把本周期用量清零，同时把新起点推给节点。<br>
+      按北京时间算，不管小鸡本身是什么时区。大多数商家选 1 号。</div>
 
     <div style="margin-top:20px;padding-top:16px;border-top:1px solid var(--line)">
       <label style="margin-top:0">域名</label>

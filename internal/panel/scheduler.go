@@ -407,17 +407,28 @@ func (s *Scheduler) cycleTick() {
 	}
 }
 
+// cycleZone 户簄重置按北京时间算。
+//
+// 不能用服务器本地时区：小鸡默认多是 UTC，
+// UTC 的 1 号 0 点 = 北京 1 号早上 8 点，跟商家后台对不上。
+// 中国大陆没有夏令时，固定 UTC+8 就是对的，不需要引 tzdata。
+var cycleZone = time.FixedZone("CST", 8*3600)
+
+// nextCycleStart 下一个重置时刻：每月 resetDay 号 00:00（北京时间）。
 func nextCycleStart(anchor time.Time, resetDay int) time.Time {
 	if resetDay < 1 {
 		resetDay = 1
 	}
 	if resetDay > 28 {
+		// 超过 28 号就拿不到：二月没有 29-31 号，
+		// time.Date 会自动滚到下个月，重置日会跳月。
 		resetDay = 28
 	}
-	y, m := anchor.Year(), anchor.Month()
-	cand := time.Date(y, m, resetDay, 0, 10, 0, 0, anchor.Location())
+	a := anchor.In(cycleZone)
+	y, m := a.Year(), a.Month()
+	cand := time.Date(y, m, resetDay, 0, 0, 0, 0, cycleZone)
 	if !cand.After(anchor) {
-		cand = time.Date(y, m+1, resetDay, 0, 10, 0, 0, anchor.Location())
+		cand = time.Date(y, m+1, resetDay, 0, 0, 0, 0, cycleZone)
 	}
 	return cand
 }
