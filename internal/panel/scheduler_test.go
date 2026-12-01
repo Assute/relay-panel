@@ -112,20 +112,19 @@ func TestOnlyBackupLeft(t *testing.T) {
 
 // switchAt：留够余量，但不低于 50%
 func TestSwitchAt(t *testing.T) {
-	g := &Group{DNSTTL: 60, PeakBps: 25_000_000} // 200Mbps
-	// 200G 配额：5% = 10G，峰值×600s = 15G，取 15G → 阈值 92.5%
+	// 现在不留余量：配额多少就用多少，用完才切
+	g := &Group{DNSTTL: 60, PeakBps: 25_000_000}
 	n := &Node{QuotaBytes: 200 * 1024 * 1024 * 1024}
-	got := switchAt(n, g)
-	if got < 0.90 || got > 0.94 {
-		t.Fatalf("200G 阈值应在 92%% 附近，实际 %.3f", got)
+	if got := switchAt(n, g); got != 1.0 {
+		t.Fatalf("200G 应用到 100%% 才切，实际 %.3f", got)
 	}
-	// 小配额时兜底到 50%
+	// 小配额也一样，不再有 50%% 下限
 	small := &Node{QuotaBytes: 1024 * 1024}
-	if v := switchAt(small, g); v != 0.5 {
-		t.Fatalf("极小配额应兜底 0.5，实际 %.3f", v)
+	if v := switchAt(small, g); v != 1.0 {
+		t.Fatalf("小配额也应为 1.0，实际 %.3f", v)
 	}
-	// 不限量永不触发
+	// 不限量
 	if v := switchAt(&Node{QuotaBytes: 0}, g); v != 1.0 {
-		t.Fatalf("不限量应返回 1.0，实际 %.3f", v)
+		t.Fatalf("不限量应为 1.0，实际 %.3f", v)
 	}
 }

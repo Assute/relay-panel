@@ -77,19 +77,13 @@ func (s *Scheduler) tick() {
 // switchAt 返回触发正常轮换的用量比例。
 // 入口换了目标后新连接立刻走新出口，但老连接还在旧节点上跑到自然结束，
 // 余量要覆盖这段尾巴：按峰值 × 10 分钟估，至少留 5%。
+// switchAt 用量到多少就该切走。
+//
+// 不留余量：用户要求用完再切。原来留 5%（或峰值 10 分钟的量）
+// 是担心切走那一瞬还在跑的长连接冲破配额，
+// 代价是 200G 的机器永远只能用到 185G。
 func switchAt(n *Node, g *Group) float64 {
-	if n.QuotaBytes <= 0 {
-		return 1.0
-	}
-	reserve := float64(n.QuotaBytes) * 0.05
-	if tail := float64(g.PeakBps) * 600; tail > reserve {
-		reserve = tail
-	}
-	ratio := 1 - reserve/float64(n.QuotaBytes)
-	if ratio < 0.5 {
-		ratio = 0.5
-	}
-	return ratio
+	return 1.0
 }
 
 // isDead 判断节点是否失联。

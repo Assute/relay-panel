@@ -1312,7 +1312,7 @@ type beatResp struct {
 // 用来判断这个 IP 还能不能被境内正常访问：被封掉的 IP 到境内通常双向不通，
 // 节点每分钟拨一次这个境内地址，超时就当「被墙」处理。
 // 挑 CDN 域名而不是裸 IP——CDN 会轮换节点，单个 IP 挂了不代表你被墙。
-const defaultProbeTarget = "gd-cu-v4.ip.zstaticcdn.com:80"
+const defaultProbeTarget = "gd-cu-v4.ip.zstaticcdn.com:80,gd-cm-v4.ip.zstaticcdn.com:80"
 
 // probeTargetFor 决定这个节点该探哪个目标。优先级：
 //  1. 节点上手工填的（probe_target_custom）

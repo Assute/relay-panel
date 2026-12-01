@@ -5,6 +5,7 @@ package node
 import (
 	"net"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -205,5 +206,74 @@ func TestRuleStatsCountWhileOpen(t *testing.T) {
 	}
 	if got := f.BytesRead(); got == 0 {
 		t.Fatal("转发总量也该实时累加")
+	}
+}
+
+// 双线探测：两个目标都不通才算一次失败，任一走通就算正常
+func TestProbeMultiTargetAnySuccess(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	alive := ln.Addr().String()
+
+	p := NewProber()
+	p.retryGap = time.Millisecond
+	p.timeout = 300 * time.Millisecond
+	// 一个死的、一个活的：应该判活
+	p.SetTarget("127.0.0.1:1," + alive)
+	p.round()
+
+	ok, _, fails, _, _, target, errMsg := p.Status()
+	if !ok {
+		t.Fatalf("任一目标通就该判正常，实际失败 %d 次（%s）", fails, errMsg)
+	}
+	if fails != 0 {
+		t.Fatalf("成功后连续失败应清零，实际 %d", fails)
+	}
+	if !strings.Contains(target, ",") {
+		t.Fatalf("目标串应保留两个，实际 %q", target)
+	}
+}
+
+// 两个都不通：应该记失败，且错误里说明是全部目标
+func TestProbeMultiTargetAllFail(t *testing.T) {
+	p := NewProber()
+	p.retryGap = time.Millisecond
+	p.timeout = 200 * time.Millisecond
+	p.SetTarget("127.0.0.1:1,127.0.0.1:2")
+	p.round()
+
+	_, _, fails, _, _, _, errMsg := p.Status()
+	// 一轮里自带三次尝试，全失败就记满 probeMaxFails，直接判定不通
+	if fails != probeMaxFails {
+		t.Fatalf("一轮打满应记 %d 次失败，实际 %d", probeMaxFails, fails)
+	}
+	if !strings.Contains(errMsg, "2 个目标") {
+		t.Fatalf("错误信息应说明两个目标都没过，实际 %q", errMsg)
+	}
+}
+
+// 目标串里的中英文逗号、空格、重复项都要能容忍
+func TestSplitProbeTargets(t *testing.T) {
+	got := splitProbeTargets(" a:1，b:2 c:3、a:1 ")
+	want := []string{"a:1", "b:2", "c:3"}
+	if len(got) != len(want) {
+		t.Fatalf("应得 %v，实际 %v", want, got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("应得 %v，实际 %v", want, got)
+		}
 	}
 }

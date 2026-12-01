@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,8 +29,9 @@ const (
 // 面板下发新的探测目标时立刻重测一轮，不用等满一分钟。
 type Prober struct {
 	mu       sync.RWMutex
-	target   string
-	gen      uint64 // 目标版本号：每换一次 +1，用来判断「这一轮跑到一半目标被换了」
+	target   string   // 原始串，面板上显示用
+	targets  []string // 拆好的目标列表，空表示没配
+	gen      uint64   // 目标版本号：每换一次 +1，用来判断「这一轮跑到一半目标被换了」
 	changed  chan struct{}
 	retryGap time.Duration
 	timeout  time.Duration
@@ -51,12 +53,16 @@ func NewProber() *Prober {
 }
 
 // SetTarget 更新探测目标（host:port）。值变了会打断当前这一轮并立刻重测。
+// SetTarget 设置探测目标。支持多个，用逗号或空格分开：
+// "联通域名:80,移动域名:80"。全部失败才算一次不通，
+// 任一走通就认为正常——单线路抽风不该被当成被墙。
 func (p *Prober) SetTarget(t string) {
+	t = strings.TrimSpace(t)
 	p.mu.Lock()
 	changed := p.target != t
 	p.target = t
+	p.targets = splitProbeTargets(t)
 	if changed {
-		// 换了目标，旧的连续次数作废
 		p.fails = 0
 		p.gen++
 	}
@@ -67,6 +73,34 @@ func (p *Prober) SetTarget(t string) {
 		default:
 		}
 	}
+}
+
+// splitProbeTargets 把 "a:80,b:80" 拆成列表，顺便去得掉空项和重复项。
+func splitProbeTargets(s string) []string {
+	s = strings.NewReplacer("、", ",", "，", ",", ";", ",", " ", ",").Replace(s)
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" || seen[part] {
+			continue
+		}
+		seen[part] = true
+		out = append(out, part)
+	}
+	return out
+}
+
+// targetsSnapshot 拷一份目标列表，避免持锁拨号
+func (p *Prober) targetsSnapshot() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.targets) == 0 {
+		return nil
+	}
+	out := make([]string, len(p.targets))
+	copy(out, p.targets)
+	return out
 }
 
 // generation 当前目标版本。round 用它判断本轮是否已经作废。
@@ -111,9 +145,9 @@ func (p *Prober) Run() {
 // 通道里的信号可能来自更早的一次下发，读它会把别人的信号吃掉，
 // 让本轮误以为「目标在中途变了」而提前退出。
 func (p *Prober) round() {
-	target := p.Target()
+	targets := p.targetsSnapshot()
 	gen := p.generation()
-	if target == "" {
+	if len(targets) == 0 {
 		p.mu.Lock()
 		p.fails, p.ok, p.done, p.errMsg = 0, true, false, ""
 		p.mu.Unlock()
@@ -124,19 +158,33 @@ func (p *Prober) round() {
 		if i > 0 {
 			time.Sleep(p.retryGap)
 			if p.generation() != gen {
-				return // 目标换了，这一轮作废，新一轮马上开始
+				return // 目标换了，这一轮作废，下一轮重新开始
 			}
 		}
-		rtt, err := dialTCP(target, p.timeout)
-		if err == nil {
-			p.record(true, rtt, "")
-			return
+		// 两条线路都试一遍：先连通后移动，
+		// 任一走通就算这一轮正常，后面的不再拨。
+		var lastErr error
+		var lastTarget string
+		for _, tg := range targets {
+			if p.generation() != gen {
+				return
+			}
+			rtt, err := dialTCP(tg, p.timeout)
+			if err == nil {
+				p.record(true, rtt, "", tg)
+				return
+			}
+			lastErr, lastTarget = err, tg
 		}
-		p.record(false, 0, err.Error())
+		msg := lastTarget + ": " + lastErr.Error()
+		if len(targets) > 1 {
+			msg = fmt.Sprintf("%d 个目标全部超时（最后 %s）", len(targets), msg)
+		}
+		p.record(false, 0, msg, "")
 	}
 }
 
-func (p *Prober) record(ok bool, rtt time.Duration, errMsg string) {
+func (p *Prober) record(ok bool, rtt time.Duration, errMsg, hit string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.done = true
@@ -146,7 +194,7 @@ func (p *Prober) record(ok bool, rtt time.Duration, errMsg string) {
 		wasBad := p.fails > 0 || !p.ok
 		p.ok, p.fails, p.rttMs, p.errMsg = true, 0, rtt.Milliseconds(), ""
 		if wasBad {
-			log.Printf("连通性恢复: %s %dms", p.target, rtt.Milliseconds())
+			log.Printf("连通性恢复: %s %dms", hit, rtt.Milliseconds())
 		}
 		return
 	}
@@ -157,7 +205,7 @@ func (p *Prober) record(ok bool, rtt time.Duration, errMsg string) {
 	if shown > probeMaxFails {
 		shown = probeMaxFails
 	}
-	log.Printf("连通性探测失败 %d/%d: %s (%s)", shown, probeMaxFails, p.target, errMsg)
+	log.Printf("连通性探测失败 %d/%d: %s", shown, probeMaxFails, errMsg)
 }
 
 // dialTCP 相当于一次 tcping：TCP 三次握手，握手完成就断开。
