@@ -353,7 +353,7 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 	order := 0
 	for _, n := range a.store.Nodes(gid) {
 		if n.SortOrder >= order {
-			order = n.SortOrder + 10
+			order = n.SortOrder + 1
 		}
 	}
 	n, err := a.store.CreateNode(Node{
@@ -1199,7 +1199,7 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 		order := 0
 		for _, x := range a.store.Nodes(in.GroupID) {
 			if x.SortOrder >= order {
-				order = x.SortOrder + 10
+				order = x.SortOrder + 1
 			}
 		}
 		created, err := a.store.CreateNode(Node{

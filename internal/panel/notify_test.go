@@ -197,15 +197,15 @@ func TestNextCycleStart(t *testing.T) {
 	// 北京 11 月 25 日 -> 下一次是 12 月 1 日 0 点
 	anchor := time.Date(2026, 11, 25, 15, 30, 0, 0, cycleZone)
 	next := nextCycleStart(anchor, 1)
-	want := time.Date(2026, 12, 1, 0, 0, 0, 0, cycleZone)
+	want := time.Date(2026, 12, 1, 0, 10, 0, 0, cycleZone)
 	if !next.Equal(want) {
 		t.Fatalf("应为 %s，实际 %s", want, next)
 	}
 
 	// 已经过了 0 点（比如 00:05），下一次要跳到下个月
-	justAfter := time.Date(2026, 12, 1, 0, 5, 0, 0, cycleZone)
+	justAfter := time.Date(2026, 12, 1, 0, 11, 0, 0, cycleZone)
 	next = nextCycleStart(justAfter, 1)
-	want = time.Date(2027, 1, 1, 0, 0, 0, 0, cycleZone)
+	want = time.Date(2027, 1, 1, 0, 10, 0, 0, cycleZone)
 	if !next.Equal(want) {
 		t.Fatalf("过了 0 点应跳下月：期望 %s，实际 %s", want, next)
 	}
@@ -213,13 +213,80 @@ func TestNextCycleStart(t *testing.T) {
 	// 小鸡本机走 UTC 也要算对：UTC 12/1 00:00 = 北京 12/1 08:00
 	utcAnchor := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	next = nextCycleStart(utcAnchor, 1)
-	want = time.Date(2027, 1, 1, 0, 0, 0, 0, cycleZone)
+	want = time.Date(2027, 1, 1, 0, 10, 0, 0, cycleZone)
 	if !next.Equal(want) {
 		t.Fatalf("UTC 服务器上应按北京时间算：期望 %s，实际 %s", want, next)
 	}
 
 	// 没填就当 1 号
-	if got := nextCycleStart(anchor, 0); !got.Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, cycleZone)) {
+	if got := nextCycleStart(anchor, 0); !got.Equal(time.Date(2026, 12, 1, 0, 10, 0, 0, cycleZone)) {
 		t.Fatalf("resetDay=0 应当 1 号，实际 %s", got)
 	}
+}
+
+// 周期重置后要把流量切回排序第一台
+func TestCycleResetSwitchesToFirst(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := s.CreateGroup(Group{Name: "阿里云", DNSName: "t.example.com", DNSTTL: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	// 三台，顺序 1/2/3，当前在第二台
+	var ids []int64
+	for i := 1; i <= 3; i++ {
+		n, err := s.CreateNode(Node{
+			GroupID: g.ID, Name: "n" + string(rune('0'+i)), IP: "10.0.0." + string(rune('0'+i)),
+			Token: "t" + string(rune('0'+i)), SortOrder: i, QuotaBytes: 100 << 30,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, n.ID)
+	}
+	s.mu.Lock()
+	for i := range s.db.Nodes {
+		s.db.Nodes[i].LastSeen = now
+		s.db.Nodes[i].Status = StatusStandby
+		s.db.Nodes[i].UsedBytes = 50 << 30
+		s.db.Nodes[i].LastCycleAt = time.Now().AddDate(0, -1, 0).Unix() // 上个月，该重置了
+	}
+	s.mu.Unlock()
+	s.SetCurrentNode(g.ID, ids[1]) // 当前在第二台
+
+	sched := NewScheduler(s, nil, DefaultConfig())
+	sched.cycleTick()
+
+	got := s.Group(g.ID)
+	if got.CurrentNode != ids[0] {
+		t.Fatalf("重置后应切回第一台 %d，实际 %d", ids[0], got.CurrentNode)
+	}
+	for _, n := range s.Nodes(g.ID) {
+		if n.UsedBytes != 0 {
+			t.Fatalf("节点 %s 用量应清零，实际 %d", n.Name, n.UsedBytes)
+		}
+	}
+}
+
+// 重置完没有可用节点时，不能把现有的搞断
+func TestCycleResetKeepsCurrentWhenNoneUsable(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _ := s.CreateGroup(Group{Name: "g", DNSName: "t.example.com", DNSTTL: 60})
+	n, _ := s.CreateNode(Node{GroupID: g.ID, Name: "only", IP: "10.0.0.1", Token: "t1", SortOrder: 1})
+	// 没心眼（LastSeen=0），不能往上切
+	s.SetCurrentNode(g.ID, 0)
+
+	sched := NewScheduler(s, nil, DefaultConfig())
+	sched.resetToFirst(s.Group(g.ID))
+
+	if got := s.Group(g.ID); got.CurrentNode != 0 {
+		t.Fatalf("没可用节点就不该改 current，实际 %d", got.CurrentNode)
+	}
+	_ = n
 }

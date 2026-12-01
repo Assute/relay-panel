@@ -368,6 +368,64 @@ func (s *Scheduler) probeRTTs(g *Group, nodes []Node) {
 
 // measureRTT 返回 TCP 握手毫秒数，失败返回 -1。
 // 本机 loopback 常常不足 1ms，向上取整到 1，避免和「还没测过」(0) 混淆。
+// switchToTarget 把流量切到指定节点。
+//
+// 和 switchTo 的区别：不挑候选（目标是命为的），
+// 也不把旧节点设成 draining —— 周期重置后它只是暂时不用，
+// 不是用完了，30 分钟后标 exhausted 就再也轮不到它了。
+func (s *Scheduler) switchToTarget(g *Group, from *Node, target Node, reason string) {
+	if target.IP == "" {
+		return
+	}
+	// dns 为 nil 是测试里的情况（没接 Cloudflare），不能因此 panic。
+	if s.dns != nil {
+		if err := s.dns.SetA(g, target.IP, g.DNSTTL); err != nil {
+			log.Printf("group %d: dns update failed: %v", g.ID, err)
+			s.store.Alert(g.ID, 0, "error", "DNS 更新失败: "+err.Error())
+			return
+		}
+	}
+	var fromID int64
+	if from != nil {
+		fromID = from.ID
+	}
+	s.store.SetCurrentNode(g.ID, target.ID)
+	s.store.Audit(g.ID, fromID, target.ID, reason)
+	log.Printf("group %d switch(%s): %v -> node %d (%s)",
+		g.ID, reason, fromName(from), target.ID, target.IP)
+}
+
+// resetToFirst 周期重置后把流量收回排序最前的一台。
+// 没有可用节点就不动，不能因为重置把业务搞断。
+func (s *Scheduler) resetToFirst(g *Group) {
+	nodes := s.store.Nodes(g.ID)
+	now := time.Now().Unix()
+	var first *Node
+	for i := range nodes {
+		n := nodes[i]
+		if !usable(n) || n.IP == "" {
+			continue
+		}
+		if n.LastSeen == 0 || now-n.LastSeen > heartbeatTimeout {
+			continue // 没上线过或已失联，不能往上切
+		}
+		if first == nil || n.SortOrder < first.SortOrder {
+			nn := n
+			first = &nn
+		}
+	}
+	if first == nil {
+		log.Printf("group %d: 周期重置后没有可用节点，保持原样", g.ID)
+		return
+	}
+	if g.CurrentNode == first.ID {
+		return // 已经在第一台上了
+	}
+	cur := s.store.CurrentNode(g.ID)
+	s.switchToTarget(g, cur, *first, "cycle")
+	s.store.Alert(g.ID, first.ID, "info", "流量已重置，切回第一台 "+first.Name)
+}
+
 func measureRTT(host string, port int, timeout time.Duration) int {
 	addr := net.JoinHostPort(host, itoa(port))
 	start := time.Now()
@@ -387,6 +445,7 @@ func measureRTT(host string, port int, timeout time.Duration) int {
 // cycleTick 月度重置。用「上次重置时间 + 一个月」判断，面板中途停机也不会漏。
 func (s *Scheduler) cycleTick() {
 	now := time.Now()
+	touched := map[int64]bool{}
 	for _, n := range s.store.AllNodes() {
 		g := s.store.Group(n.GroupID)
 		if g == nil {
@@ -404,6 +463,14 @@ func (s *Scheduler) cycleTick() {
 		s.store.CycleReset(n.ID)
 		log.Printf("node %d: 周期重置，已用量清零", n.ID)
 		s.store.Alert(n.GroupID, n.ID, "info", "流量周期重置，本周期用量已清零")
+		touched[n.GroupID] = true
+	}
+	// 一个分组的节点全部重置完之后，再把流量切回排序第一台。
+	// 放在循环外面：否则 N 个节点会引起 N 次 DNS 切换。
+	for gid := range touched {
+		if g := s.store.Group(gid); g != nil {
+			s.resetToFirst(g)
+		}
 	}
 }
 
@@ -414,7 +481,8 @@ func (s *Scheduler) cycleTick() {
 // 中国大陆没有夏令时，固定 UTC+8 就是对的，不需要引 tzdata。
 var cycleZone = time.FixedZone("CST", 8*3600)
 
-// nextCycleStart 下一个重置时刻：每月 resetDay 号 00:00（北京时间）。
+// nextCycleStart 下一个重置时刻：每月 resetDay 号 00:10（北京时间）。
+// 留 10 分钟是为了跟商家后台的 0 点错开，避开整点的峰值。
 func nextCycleStart(anchor time.Time, resetDay int) time.Time {
 	if resetDay < 1 {
 		resetDay = 1
@@ -426,9 +494,9 @@ func nextCycleStart(anchor time.Time, resetDay int) time.Time {
 	}
 	a := anchor.In(cycleZone)
 	y, m := a.Year(), a.Month()
-	cand := time.Date(y, m, resetDay, 0, 0, 0, 0, cycleZone)
+	cand := time.Date(y, m, resetDay, 0, 10, 0, 0, cycleZone)
 	if !cand.After(anchor) {
-		cand = time.Date(y, m+1, resetDay, 0, 0, 0, 0, cycleZone)
+		cand = time.Date(y, m+1, resetDay, 0, 10, 0, 0, cycleZone)
 	}
 	return cand
 }
