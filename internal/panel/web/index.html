@@ -397,11 +397,11 @@ function onlineCell(x){
 function probeCell(x){
   const n = x.node;
   if(!n.probe_target) return '<span class="dim">—</span>';
-  // 双线探测会拿到 "联通:80,移动:80"，全写下来显示不开，
-  // 列里只显示第一个 + 余数，完整地址放 title。
+  // 双线探测拿到的是 "a:80,b:80"，一行一个，全写下来也看得清
   const list = String(n.probe_target||'').split(/[,\s]+/).filter(Boolean);
-  const shown = list.length > 1 ? `${list[0]} +${list.length-1}` : (list[0]||'');
-  const tgt = `<div class="dim mono" style="white-space:nowrap;font-size:11px" title="${esc(n.probe_target)}">${esc(shown)}</div>`;
+  const tgt = list.length
+    ? `<div class="dim mono" style="font-size:11px;line-height:1.45">${list.map(x=>esc(x)).join('<br>')}</div>`
+    : '';
   if(!n.probe_done) return `<span class="dim">探测中…</span>${tgt}`;
   if(n.unreachable){
     return `<span style="color:var(--err)">连续超时 ${n.probe_fails}/3</span>${tgt}`;
