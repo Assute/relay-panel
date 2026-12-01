@@ -1256,11 +1256,11 @@ function dlgGroup(isNew, gid){
     <input id="f_probe" type="number" value="${g?g.probe_port:0}">
     <div class="hint">切换前探测节点是否可达。填 0 表示不探测，只信心跳。</div>
     <label>连通性探测目标（可选）</label>
-    <input id="f_probetarget" type="text" value="${g?esc(g.probe_target||''):''}" placeholder="留空 = gd-cu-v4.ip.zstaticcdn.com:80">
+    <input id="f_probetarget" type="text" value="${g?esc(g.probe_target||''):''}" placeholder="留空 = 联通 + 移动双线默认">
     <div class="hint">本组所有节点每分钟拨一次这个 host:port，连续三次超时就切走。<br>
       填一个<b>境内</b>地址（比如国内 CDN 的 80 端口）就能当「IP 是否被墙」的探针：<br>
       被封的 IP 到境内通常双向不通，拨号会超时。<br>
-      留空就用内置默认目标 gd-cu-v4.ip.zstaticcdn.com:80，不用配。</div>
+      留空就用内置双线默认（联通 + 移动），不用配。</div>
     <label>流量重置日（每月几号 0 点，北京时间）</label>
     <input id="f_reset" type="number" min="1" max="28" value="${g?g.reset_day:1}">
     <div class="hint">到点自动把本周期用量清零，把新起点推给节点，
@@ -1335,12 +1335,12 @@ function dlgNode(id){
     <div class="hint">绝大多数商家只算上传（出向）。选错了用量会差一倍。</div>
     <label>本机流量配额（GB）</label>
     <input id="n_quota" type="number" value="${n?Math.round(n.quota_bytes/1073741824):200}">
-    <div class="hint">按商家后台填。面板自动留 5% 余量，不用自己减。</div>
+    <div class="hint">按商家后台填。填 200 就是用到 200GB 才切走，<b>不用自己减 5%</b>。</div>
 
     <label>连通性探测目标（可选）</label>
-    <input id="n_probe" type="text" value="${n?esc(n.probe_target_custom||''):''}" placeholder="留空 = gd-cu-v4.ip.zstaticcdn.com:80">
+    <input id="n_probe" type="text" value="${n?esc(n.probe_target_custom||''):''}" placeholder="留空 = 联通 + 移动双线默认">
     <div class="hint">节点每分钟拨一次这个 TCP 端口，连续三次不通就把这台切走。<br>
-      留空就用默认的 gd-cu-v4.ip.zstaticcdn.com:80（判断 IP 是否被墙），一般不用填。</div>
+      留空就用默认的联通 + 移动双线（任一走通就算正常），一般不用填。填多个用逗号隔开。</div>
 
     <label style="display:flex;align-items:center;gap:9px;cursor:pointer;margin-top:16px;color:var(--txt)">
       <input type="checkbox" id="n_backup" ${n&&n.is_backup?'checked':''} style="width:auto;margin:0">
