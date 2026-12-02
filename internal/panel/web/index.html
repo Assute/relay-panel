@@ -453,8 +453,12 @@ function usageCell(x){
     return `<span class="dim">— 未上报</span>
       <div class="sm dim">等节点第一次心跳</div>`;
   }
+  // 两条线都是面板算好的生效值：留空走默认 180/189，超过配额会被压到配额
+  const sw = x.switch_gb || 0, sd = x.shutdown_gb || 0;
+  const lines = `<div class="sm dim mono">切 ${sw?sw+'G':'—'} · 关 ${sd?sd+'G':'—'}</div>`;
   return `${gb(n.used_bytes)} / ${gb(n.quota_bytes)}
     <div class="sm dim">${pct(n.used_bytes,n.quota_bytes).toFixed(1)}%</div>${bar(n.used_bytes,n.quota_bytes)}
+    ${lines}
     <div class="sm dim mono" title="节点上报的网卡累计值（${esc(n.iface||'—')}），直接跟服务器 /proc/net/dev 对账">网卡 ${gb(n.nic_reported)}</div>`;
 }
 function pct(a,b){ return b>0 ? Math.min(100, a/b*100) : 0; }
@@ -481,6 +485,7 @@ function statusTag(st){
     online:['t-ok','运行中'], standby:['t-grey','待命'], pending:['t-grey','未接入'],
     draining:['t-warn','收尾中'], exhausted:['t-err','已用尽'], dead:['t-err','失联'],
     unreachable:['t-err','待恢复'],
+    poweredoff:['t-err','已关机'],
     disabled:['t-grey','已停用'],
   };
   const [c,t] = m[st]||['t-grey',st];
@@ -730,7 +735,7 @@ function viewHome(){
       <table><thead><tr><th style="width:170px">时间</th><th>从</th><th>到</th><th>原因</th></tr></thead><tbody>
       ${S.events.slice(0,6).map(e=>{
         const f=S.nodes.find(x=>x.node.id===e.from_node), t=S.nodes.find(x=>x.node.id===e.to_node);
-        const why={init:['初始化','t-grey'],quota:['配额用尽','t-warn'],manual:['手动切换','t-info'],dead:['节点失联','t-err'],unreachable:['上游不通','t-err']}[e.reason]||[e.reason,'t-grey'];
+        const why={init:['初始化','t-grey'],quota:['切换额度到线','t-warn'],shutdown:['关机额度到线','t-err'],manual:['手动切换','t-info'],dead:['节点失联','t-err'],unreachable:['上游不通','t-err']}[e.reason]||[e.reason,'t-grey'];
         return `<tr><td class="sm dim">${dt(e.at)}</td>
           <td>${f?esc(f.node.name):'—'}</td>
           <td>${t?esc(t.node.name):'—'}</td>
@@ -923,7 +928,7 @@ function viewNodes(){
             <button class="icon ghost" title="复制对接命令" onclick="nodeCmd(${n.id})">${I.copy}</button>
             ${outdate?`<button class="icon ghost" title="更新到 ${esc(nodeTarget)}" onclick="updateNodes(${n.id})" style="color:var(--warn)">${I.sync}</button>`:''}
             <button class="icon ghost" title="编辑" onclick="dlgNode(${n.id})">${I.edit}</button>
-            ${n.unreachable?`<button class="icon ghost" title="恢复调度（确认已能连上游）" onclick="recoverNode(${n.id})" style="color:var(--ok)">${I.refresh}</button>`:''}
+            ${(n.unreachable||n.status==='poweredoff')?`<button class="icon ghost" title="${n.status==='poweredoff'?'恢复调度（先在商家面板开机；用量没清零会被立刻再关掉）':'恢复调度（确认已能连上游）'}" onclick="recoverNode(${n.id})" style="color:var(--ok)">${I.refresh}</button>`:''}
             ${isCur?'':(n.ip?`<button class="icon ghost" title="切到这台" onclick="promote(${n.id})">${I.swap}</button>`:`<button class="icon ghost" disabled title="IP 未上报，无法切换">${I.swap}</button>`)}
             <button class="icon ghost" title="清零本周期" onclick="resetNode(${n.id})">${I.broom}</button>
             <button class="icon ghost" title="删除" onclick="delNode(${n.id})">${I.trash}</button>
@@ -953,7 +958,7 @@ function viewEvents(){
     <table><thead><tr><th style="width:180px">时间</th><th style="width:200px">从</th><th style="width:200px">到</th><th>原因</th></tr></thead><tbody>
     ${S.events.length?S.events.map(e=>{
       const f=S.nodes.find(x=>x.node.id===e.from_node), t=S.nodes.find(x=>x.node.id===e.to_node);
-      const why={init:['初始化','t-grey'],quota:['配额用尽','t-warn'],manual:['手动切换','t-info'],dead:['节点失联','t-err'],unreachable:['上游不通','t-err']}[e.reason]||[e.reason,'t-grey'];
+      const why={init:['初始化','t-grey'],quota:['切换额度到线','t-warn'],shutdown:['关机额度到线','t-err'],manual:['手动切换','t-info'],dead:['节点失联','t-err'],unreachable:['上游不通','t-err']}[e.reason]||[e.reason,'t-grey'];
       return `<tr><td class="sm dim">${dt(e.at)}</td>
         <td>${f?esc(f.node.name):'—'}</td><td>${t?esc(t.node.name):'—'}</td>
         <td><span class="tag ${why[1]}">${why[0]}</span></td></tr>`;
@@ -1335,7 +1340,17 @@ function dlgNode(id){
     <div class="hint">绝大多数商家只算上传（出向）。选错了用量会差一倍。</div>
     <label>本机流量配额（GB）</label>
     <input id="n_quota" type="number" value="${n?Math.round(n.quota_bytes/1073741824):200}">
-    <div class="hint">按商家后台填。填 200 就是用到 200GB 才切走，<b>不用自己减 5%</b>。</div>
+    <div class="hint">按商家后台填，这是商家给的上限，不会触发任何动作。</div>
+
+    <label>切换额度（GB）</label>
+    <input id="n_switch" type="number" value="${n?(n.switch_bytes?Math.round(n.switch_bytes/1073741824):''):''}" placeholder="留空 = 180">
+    <div class="hint">用量到这个数就把域名切到下一台。留空用默认 <b>180</b>。<br>
+      切换只改 DNS，已经在跑的长连接还走在旧机器上，所以后面还有一条关机线。</div>
+
+    <label>关机额度（GB）</label>
+    <input id="n_shutdown" type="number" value="${n?(n.shutdown_bytes?Math.round(n.shutdown_bytes/1073741824):''):''}" placeholder="留空 = 189">
+    <div class="hint">用量到这个数就 SSH 登上去 <b>poweroff</b>，硬停流量，防止跑过商家配额。<br>
+      留空用默认 <b>189</b>。必须大于切换额度；两个都留空就是 180 切、189 关。</div>
 
     <label>连通性探测目标（可选）</label>
     <input id="n_probe" type="text" value="${n?esc(n.probe_target_custom||''):''}" placeholder="留空 = 联通 + 移动双线默认">
@@ -1365,11 +1380,17 @@ async function saveNode(id){
     iface: $('#n_iface').value.trim()||'eth0',
     bill_mode: $('#n_bill').value,
     quota_gb: parseInt($('#n_quota').value||'0',10),
+    // 留空就是「用默认」，所以空串要发 0 而不是 NaN
+    switch_gb: parseInt($('#n_switch').value||'0',10)||0,
+    shutdown_gb: parseInt($('#n_shutdown').value||'0',10)||0,
     is_backup: !!$('#n_backup')?.checked,
     probe_target_custom: ($('#n_probe')?.value||'').trim(),
   };
   if($('#n_order')) body.sort_order = parseInt($('#n_order').value||'0',10);
   if(!body.name){ alert('名称必填'); return; }
+  if(body.switch_gb && body.shutdown_gb && body.shutdown_gb <= body.switch_gb){
+    alert('关机额度必须大于切换额度，否则等于跳过切换直接断电'); return;
+  }
   try{
     if(id){
       await api('PATCH','/api/nodes/'+id, body);

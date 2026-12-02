@@ -26,10 +26,16 @@ type Scheduler struct {
 	dns   DNSProvider
 	cnf   *Config
 	kick  chan struct{}
+
+	// poweroffFn 真正执行关机。抽成字段只为测试能把它换掉——
+	// 巡检跑在测试里时不该真的去 SSH 一台 10.0.0.1。
+	poweroffFn func(n *Node, g *Group, lim int64)
 }
 
 func NewScheduler(s *Store, dns DNSProvider, c *Config) *Scheduler {
-	return &Scheduler{store: s, dns: dns, cnf: c, kick: make(chan struct{}, 1)}
+	sch := &Scheduler{store: s, dns: dns, cnf: c, kick: make(chan struct{}, 1)}
+	sch.poweroffFn = sch.poweroff
+	return sch
 }
 
 // Kick 让面板在增删节点/规则后立刻巡检一次，不用等下一个周期
@@ -74,16 +80,56 @@ func (s *Scheduler) tick() {
 	}
 }
 
-// switchAt 返回触发正常轮换的用量比例。
-// 入口换了目标后新连接立刻走新出口，但老连接还在旧节点上跑到自然结束，
-// 余量要覆盖这段尾巴：按峰值 × 10 分钟估，至少留 5%。
-// switchAt 用量到多少就该切走。
+// 两条用量线，单位 GB，都可以按节点单独改。
 //
-// 不留余量：用户要求用完再切。原来留 5%（或峰值 10 分钟的量）
-// 是担心切走那一瞬还在跑的长连接冲破配额，
-// 代价是 200G 的机器永远只能用到 185G。
-func switchAt(n *Node, g *Group) float64 {
-	return 1.0
+// 切换额度：到线就把域名换到下一台。默认 180，给 200G 的机器留 20G 余量——
+// 换 DNS 只能影响新连接，已经在跑的长连接照旧走在旧机器上。
+//
+// 关机额度：到线就把这台机器断电。默认 189，比商家配额早 11G。
+// 这条线存在的唯一理由是切换拦不住存量连接：旧机器上的 relay-node 不会因为
+// DNS 变了就停，用量会一路涨到商家那边掐掉为止。断电才是硬停。
+const (
+	DefaultSwitchGB   = 180
+	DefaultShutdownGB = 189
+)
+
+const gib int64 = 1024 * 1024 * 1024
+
+// switchLimit 返回切换额度（字节）。0 表示这台不按用量切。
+func switchLimit(n *Node) int64 {
+	if n.QuotaBytes <= 0 {
+		return 0 // 不限量：永远不因为用量切走
+	}
+	lim := n.SwitchBytes
+	if lim <= 0 {
+		lim = DefaultSwitchGB * gib
+	}
+	// 配额比默认线还小：以配额为准，不然这条线永远触发不到
+	if lim > n.QuotaBytes {
+		lim = n.QuotaBytes
+	}
+	return lim
+}
+
+// shutdownLimit 返回关机额度（字节）。0 表示这台没有关机线。
+//
+// 关机线必须晚于切换线：反过来会先断电再换域名，那一小段时间域名指着
+// 一台已经关掉的机器，等于自己造了一次故障。
+func shutdownLimit(n *Node) int64 {
+	if n.QuotaBytes <= 0 {
+		return 0
+	}
+	lim := n.ShutdownBytes
+	if lim <= 0 {
+		lim = DefaultShutdownGB * gib
+	}
+	if lim > n.QuotaBytes {
+		lim = n.QuotaBytes
+	}
+	if lim <= switchLimit(n) {
+		return 0
+	}
+	return lim
 }
 
 // isDead 判断节点是否失联。
@@ -111,7 +157,7 @@ func usable(n Node) bool {
 		return false // 上游不通，等人工恢复
 	}
 	switch n.Status {
-	case StatusDisabled, StatusExhausted, StatusDraining, StatusUnreachable:
+	case StatusDisabled, StatusExhausted, StatusDraining, StatusUnreachable, StatusPoweredOff:
 		return false
 	}
 	return true
@@ -145,6 +191,11 @@ func (s *Scheduler) tickGroup(g *Group) {
 	if len(nodes) == 0 {
 		return
 	}
+
+	// 关机额度先查，而且不看是不是当前节点。
+	// 理由：切换过之后旧机器还在跑存量连接，用量继续涨；
+	// 当前节点也可能因为没别处可切而一直挂在这条线上。两种情况都得关。
+	s.enforceShutdown(g, nodes)
 
 	// 顺手更新延迟（限频，不阻塞主流程）
 	s.probeRTTs(g, nodes)
@@ -221,15 +272,8 @@ func (s *Scheduler) tickGroup(g *Group) {
 		return
 	}
 
-	// 3) 用量到阈值：正常轮换
-	//
-	// 配额 0 表示不限量，这种节点永远不该因为「用量」被切走。
-	// 原来直接比 used < quota*ratio，quota=0 时变成 0 < 0 = false，
-	// 于是每一轮都被判成「到线了」——不限量的节点会被反复切来切去。
-	if cur.QuotaBytes <= 0 {
-		return
-	}
-	if float64(cur.UsedBytes) < float64(cur.QuotaBytes)*switchAt(cur, g) {
+	// 3) 用量到切换额度：正常轮换
+	if !switchDue(cur) {
 		return
 	}
 	// 用户手工切过来的，锁定期内不自动切走
@@ -237,6 +281,110 @@ func (s *Scheduler) tickGroup(g *Group) {
 		return
 	}
 	s.switchTo(g, cur, nodes, "quota")
+}
+
+// switchDue 用量到切换额度了没有。
+//
+// 配额 0 表示不限量，这种节点永远不该因为「用量」被切走。
+// 早先直接比 used < quota*ratio，quota=0 时变成 0 < 0 = false，
+// 于是每一轮都被判成「到线了」——不限量的节点会被反复切来切去。
+func switchDue(n *Node) bool {
+	lim := switchLimit(n)
+	if lim <= 0 {
+		return false
+	}
+	return n.UsedBytes >= lim
+}
+
+// enforceShutdown 关机额度：到线的节点真断电。
+//
+// 为什么独立于切换：
+//   - 切换只改 DNS，旧机器上的 relay-node 照跑，存量长连接不认 DNS；
+//   - 所以「当前节点」和「已经切走的节点」都可能继续吃到关机线；
+//   - 而关机之后心跳就停了，用量冻在额度上，下一轮巡检还会命中同一条线，
+//     所以必须靠 PoweroffAt 挡住重复下发。
+func (s *Scheduler) enforceShutdown(g *Group, nodes []Node) {
+	// 当前节点以 store 为准：传进来的 g 是巡检开始时的快照，
+	// 中间可能已经被别的分支切过了。
+	cur := s.store.CurrentNode(g.ID)
+	now := time.Now().Unix()
+	for i := range nodes {
+		n := &nodes[i]
+		lim := shutdownLimit(n)
+		if lim <= 0 || n.PoweroffAt > 0 || n.UsedBytes < lim {
+			continue
+		}
+		// 心跳早就停了：机器多半已经不在了，SSH 过去也只是超时刷告警。
+		// 流量这时候也已经停了，没有关的必要。
+		if n.LastSeen > 0 && now-n.LastSeen > heartbeatTimeout {
+			continue
+		}
+
+		// 先把状态改掉再动手：当前节点要立刻从候选里排掉，
+		// 否则下面 switchTo 会挑回它自己（nodes 是快照，store 改了它不知道）。
+		n.Status = StatusPoweredOff
+		if cur != nil && cur.ID == n.ID {
+			log.Printf("group %d: 节点 %d (%s) 用量 %s 到关机额度 %s，先切走再关机",
+				g.ID, n.ID, n.Name, humanBytes(n.UsedBytes), humanBytes(lim))
+			// from 传 nil：这台马上要断电，不该被标成 draining 等 30 分钟收尾
+			s.switchTo(g, nil, nodes, "shutdown")
+			cur = s.store.CurrentNode(g.ID)
+		}
+		s.store.MarkPoweroff(n.ID)
+		if s.poweroffFn != nil {
+			s.poweroffFn(n, g, lim)
+		} else {
+			s.poweroff(n, g, lim)
+		}
+	}
+}
+
+// poweroff 登上去执行 poweroff。
+//
+// 失败不重试：30 秒一轮巡检，自动重试就是每 30 秒一条告警。
+// 留着 PoweroffAt 停下重试，把失败原因报一次，等人处理——
+// 要重来就点「恢复」，那时标记会被清掉。
+func (s *Scheduler) poweroff(n *Node, g *Group, lim int64) {
+	if n.IP == "" {
+		s.store.Alert(g.ID, n.ID, "error",
+			"节点 "+n.Name+" 到关机额度但没有 IP，无法登录关机，请手动处理")
+		return
+	}
+	cred := pickCredFrom(s.store, n)
+	if cred == nil || cred.Password == "" {
+		// 没有密码就只能报警。标记留着，避免每 30 秒报同一条。
+		log.Printf("group %d: node %d (%s) 到关机额度，但没有 SSH 凭据", g.ID, n.ID, n.Name)
+		s.store.Alert(g.ID, n.ID, "error",
+			"节点 "+n.Name+" 用量 "+humanBytes(n.UsedBytes)+" 已达关机额度 "+
+				humanBytes(lim)+"，但面板没有这台的 SSH 密码，无法关机。请手动处理，或清零本周期后点恢复")
+		return
+	}
+	port := cred.Port
+	if port <= 0 {
+		port = 22
+	}
+	out, fp, err := runPoweroff(sshTarget{
+		Host: n.IP, Port: port, User: cred.User,
+		Pass: cred.Password, HostKey: cred.HostKey,
+	}, 30*time.Second)
+	if err != nil {
+		log.Printf("group %d: node %d (%s) 关机失败: %v\n%s", g.ID, n.ID, n.Name, err, out)
+		s.store.Alert(g.ID, n.ID, "error",
+			"节点 "+n.Name+" 到关机额度但关机失败: "+err.Error()+
+				"。已停止自动重试，确认机器状态后点「恢复」再试")
+		return
+	}
+	// 指纹变了多半是重装过，顺手更新，下次关机不会卡在指纹校验
+	if fp != "" && fp != cred.HostKey {
+		c := *cred
+		c.HostKey = fp
+		_, _ = s.store.SaveCred(c)
+	}
+	log.Printf("group %d: node %d (%s) 用量 %s 到关机额度，已关机",
+		g.ID, n.ID, n.Name, humanBytes(n.UsedBytes))
+	s.store.Alert(g.ID, n.ID, "error",
+		"节点 "+n.Name+" 用量 "+humanBytes(n.UsedBytes)+" 已达关机额度 "+
+			humanBytes(lim)+"，已关机。本周期内不再参与调度")
 }
 
 // switchTo 从候选里挑一台把域名切过去。任何一步失败都保持原样，等下一轮重试。
@@ -313,6 +461,9 @@ func (s *Scheduler) switchTo(g *Group, from *Node, nodes []Node, reason string) 
 			s.store.Alert(g.ID, cand.ID, "warn", "上一台失联，已切到 "+cand.Name+tag)
 		case "unreachable":
 			s.store.Alert(g.ID, cand.ID, "warn", "上一台连不上上游，已切到 "+cand.Name+tag+"（原节点需人工恢复）")
+		case "shutdown":
+			// 关机那条路自己还会再报一条「已关机」，这里只说切走了
+			s.store.Alert(g.ID, cand.ID, "warn", "上一台到关机额度，已切到 "+cand.Name+tag)
 		}
 		return
 	}

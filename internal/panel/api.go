@@ -318,6 +318,10 @@ func (a *API) listNodes(w http.ResponseWriter, r *http.Request) {
 			// 从没上报过的节点，显示「0 GB」会让人以为统计正常只是没流量，
 			// 实际是根本没数据。前端拿这个标志区分。
 			"never_reported": n.LastSeen == 0,
+			// 两条用量线的生效值（GB）。节点上存的是覆盖值，0 表示走默认，
+			// 还会被配额压一道——算好的结果直接下发，省得前端再推一遍同样的规则。
+			"switch_gb":   switchLimit(&n) / gib,
+			"shutdown_gb": shutdownLimit(&n) / gib,
 		})
 	}
 	writeJSON(w, 200, out)
@@ -335,9 +339,12 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		Iface    string `json:"iface"`
 		BillMode string `json:"bill_mode"`
 		QuotaGB  int64  `json:"quota_gb"`
-		IsBackup bool   `json:"is_backup"`
-		Role     string `json:"role"`
-		Forward  *bool  `json:"forward"`
+		// SwitchGB / ShutdownGB 两条用量线，0 = 用默认（180 / 189）
+		SwitchGB   int64 `json:"switch_gb"`
+		ShutdownGB int64 `json:"shutdown_gb"`
+		IsBackup   bool  `json:"is_backup"`
+		Role       string `json:"role"`
+		Forward    *bool  `json:"forward"`
 		// ProbeTarget 留空则用第一条线路的上游
 		ProbeTarget string `json:"probe_target_custom"`
 	}
@@ -348,6 +355,20 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 	if in.Name == "" {
 		writeJSON(w, 400, map[string]string{"error": "名称必填"})
 		return
+	}
+	if in.SwitchGB > 0 || in.ShutdownGB > 0 {
+		sw, sd := in.SwitchGB, in.ShutdownGB
+		if sw <= 0 {
+			sw = DefaultSwitchGB
+		}
+		if sd <= 0 {
+			sd = DefaultShutdownGB
+		}
+		if sd <= sw {
+			writeJSON(w, 400, map[string]string{
+				"error": "关机额度必须大于切换额度，否则等于跳过切换直接断电"})
+			return
+		}
 	}
 	// IP 可以留空：节点首次心跳时面板会从连接里识别并自动填入
 	order := 0
@@ -363,6 +384,8 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		Iface:             in.Iface,
 		BillMode:          in.BillMode,
 		QuotaBytes:        in.QuotaGB * 1024 * 1024 * 1024,
+		SwitchBytes:       in.SwitchGB * 1024 * 1024 * 1024,
+		ShutdownBytes:     in.ShutdownGB * 1024 * 1024 * 1024,
 		SortOrder:         order,
 		ProbeTargetCustom: strings.TrimSpace(in.ProbeTarget),
 		Token:             randHex(24),
@@ -454,6 +477,9 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 		IsBackup  *bool  `json:"is_backup"`
 		// ProbeTarget 指针：区分「没传」和「传了空字符串（清空自定义目标）」
 		ProbeTarget *string `json:"probe_target_custom"`
+		// SwitchGB / ShutdownGB 同理：nil = 不改，0 = 恢复默认（180 / 189）
+		SwitchGB   *int64 `json:"switch_gb"`
+		ShutdownGB *int64 `json:"shutdown_gb"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
@@ -462,6 +488,45 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 	n := *old
 	if in.ProbeTarget != nil {
 		n.ProbeTargetCustom = strings.TrimSpace(*in.ProbeTarget)
+	}
+	if in.SwitchGB != nil {
+		if *in.SwitchGB < 0 {
+			writeJSON(w, 400, map[string]string{"error": "切换额度不能是负数"})
+			return
+		}
+		n.SwitchBytes = *in.SwitchGB * 1024 * 1024 * 1024
+	}
+	if in.ShutdownGB != nil {
+		if *in.ShutdownGB < 0 {
+			writeJSON(w, 400, map[string]string{"error": "关机额度不能是负数"})
+			return
+		}
+		n.ShutdownBytes = *in.ShutdownGB * 1024 * 1024 * 1024
+	}
+	// 两条线都落定之后再校验顺序。比的是「填进去的意图」而不是算出来的生效值：
+	// 配额很小的时候两条线会被一起压到配额上，那不是用户填错，不该拦。
+	// nil = 这次没动它，取节点上现有的值（0 表示走默认）。
+	if in.SwitchGB != nil || in.ShutdownGB != nil {
+		toGB := func(v int64) int64 {
+			if v <= 0 {
+				return 0
+			}
+			return v / (1024 * 1024 * 1024)
+		}
+		eff := func(v int64, dflt int64) int64 {
+			if v > 0 {
+				return v
+			}
+			return dflt
+		}
+		sw := eff(toGB(n.SwitchBytes), DefaultSwitchGB)
+		sd := eff(toGB(n.ShutdownBytes), DefaultShutdownGB)
+		if sd <= sw {
+			writeJSON(w, 400, map[string]string{
+				"error": "关机额度必须大于切换额度（现在填的是切换 " + itoa(int(sw)) +
+					"G、关机 " + itoa(int(sd)) + "G）"})
+			return
+		}
 	}
 	if in.IsBackup != nil {
 		n.IsBackup = *in.IsBackup
@@ -815,21 +880,9 @@ func (a *API) saveSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// pickCred 找这台机器该用哪份 SSH 凭据。三级回退：
-//
-//  1. 节点上记的 CredID —— 最准，换了 IP 也能找回自己那一条
-//  2. 当前 IP —— 没记 CredID 的老节点，IP 没变就靠这个
-//  3. 最近用过的那份密码 —— 自用机器通常同一个 root 密码
-//
-// 都没有就返回 nil，让调用方报错。
+// pickCred 找这台机器该用哪份 SSH 凭据（实现见 pickCredFrom）。
 func (a *API) pickCred(n *Node) *Cred {
-	if c := a.store.CredByID(n.CredID); c != nil && c.Password != "" {
-		return c
-	}
-	if c := a.store.CredByIP(n.IP); c != nil && c.Password != "" {
-		return c
-	}
-	return a.store.LastCred()
+	return pickCredFrom(a.store, n)
 }
 
 // updateNodes 一键更新节点：把面板里嵌的 node 推过去重启，
@@ -1418,9 +1471,26 @@ func (a *API) agentStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// recoverNode 人工恢复被连通性自检封掉的节点。
+// recoverNode 人工恢复被连通性自检封掉、或被关机额度关掉的节点。
 func (a *API) recoverNode(w http.ResponseWriter, r *http.Request) {
-	n := a.store.RecoverNode(pathID(r, "id"))
+	old := a.store.Node(pathID(r, "id"))
+	if old == nil {
+		writeJSON(w, 404, map[string]string{"error": "节点不存在"})
+		return
+	}
+	// 关机是硬线：用量还在额度上就恢复，下一轮巡检会立刻再关一次，
+	// 白折腾一趟还把告警刷两遍。先让用户把本周期清零。
+	// 只管 poweredoff 这一种：上游不通的节点用量再高也照样允许恢复，
+	// 那是两件事。
+	if old.Status == StatusPoweredOff {
+		if lim := shutdownLimit(old); lim > 0 && old.UsedBytes >= lim {
+			writeJSON(w, 400, map[string]string{
+				"error": "这台本周期用量 " + humanBytes(old.UsedBytes) + " 仍超过关机额度 " +
+					humanBytes(lim) + "，先点「清零本周期」再恢复"})
+			return
+		}
+	}
+	n := a.store.RecoverNode(old.ID)
 	if n == nil {
 		writeJSON(w, 404, map[string]string{"error": "节点不存在"})
 		return

@@ -27,6 +27,10 @@ const (
 	// unreachable 是「它自己连不上上游」，必须人工点「恢复」才重新参与调度，
 	// 否则它每分钟都会再报一次不通，切来切去没完。
 	StatusUnreachable = "unreachable"
+	// StatusPoweredOff 用量到了关机额度，已被面板登上去 poweroff。
+	// 和 exhausted 的区别：exhausted 只是「这台不用了」，机器还活着；
+	// poweredoff 是机器已经断电，只有周期重置或人工开机才能回来。
+	StatusPoweredOff = "poweredoff"
 )
 
 type Group struct {
@@ -77,6 +81,18 @@ type Node struct {
 	Forward bool   `json:"forward"` // 本机是否跑转发器
 
 	QuotaBytes    int64 `json:"quota_bytes"`
+	// SwitchBytes 切换额度：用量到这个数就把域名切到下一台。0 = 用默认（180GB）。
+	// 和 QuotaBytes 分开是因为配额是商家给的上限，而「什么时候该走」是自己的策略。
+	SwitchBytes int64 `json:"switch_bytes"`
+	// ShutdownBytes 关机额度：用量到这个数就把这台机器直接断电。0 = 用默认（189GB）。
+	// 切换只改 DNS，旧机器上的 relay-node 照跑，存量长连接不认 DNS，
+	// 拦不住最后那几 GB —— 只有关机拦得住。
+	ShutdownBytes int64 `json:"shutdown_bytes"`
+	// PoweroffAt 已执行关机的时间戳。0 = 没关过。
+	// 关过就不再重复发命令：机器断电后心跳停了，用量冻在额度上，
+	// 每 30 秒巡检都会再次命中这条线。
+	PoweroffAt int64 `json:"poweroff_at,omitempty"`
+
 	UsedBytes     int64 `json:"used_bytes"`      // 本周期已用 = NicReported - CycleStartNic
 	CycleStartNic int64 `json:"cycle_start_nic"` // 周期起点的网卡累计值
 	NicReported   int64 `json:"nic_reported"`    // Agent 上报的网卡累计（单调）
@@ -533,6 +549,9 @@ func (s *Store) UpdateNode(n Node) error {
 			n.UsedBytes = s.db.Nodes[i].UsedBytes
 			n.AccountMigrated = s.db.Nodes[i].AccountMigrated
 			n.AgentStamp = s.db.Nodes[i].AgentStamp
+			// 关机标记同理：它是「已经发过 poweroff」的证据，
+			// 编辑对话框里的旧副本不能把它抹掉，否则每改一次设置就重关一次机。
+			n.PoweroffAt = s.db.Nodes[i].PoweroffAt
 			// 实时观测值同理，编辑不该把它们清成 0
 			n.RxBps = s.db.Nodes[i].RxBps
 			n.TxBps = s.db.Nodes[i].TxBps
@@ -849,6 +868,9 @@ func (s *Store) UpdateMetrics(nodeID int64, m Metrics) (becameUnreachable bool) 
 
 // RecoverNode 人工恢复：解除「上游不通」的封禁，重新参与调度。
 // 不自动切回当前节点——恢复只是让它重新变成可用候选。
+//
+// 关机额度触发的 poweredoff 也能这样恢复：在商家面板手动开机之后点一下，
+// 这台就重新进候选。用量没清零的话下一轮还会再关它一次，那是正确的语义。
 func (s *Store) RecoverNode(nodeID int64) *Node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -860,7 +882,10 @@ func (s *Store) RecoverNode(nodeID int64) *Node {
 		n.Unreachable = false
 		n.ProbeFails = 0
 		n.ProbeErr = ""
-		if n.Status == StatusUnreachable {
+		// 关机标记也一起清：恢复的意思是「这台重新受调度器管」，
+		// 留着标记它就再也不会因为关机额度被关（除非又清零一次）。
+		n.PoweroffAt = 0
+		if n.Status == StatusUnreachable || n.Status == StatusPoweredOff {
 			n.Status = StatusStandby
 		}
 		_ = s.save()
@@ -1165,6 +1190,23 @@ func (s *Store) SetStatus(nodeID int64, st string) {
 	}
 }
 
+// MarkPoweroff 记下「已对这台下过关机命令」。
+//
+// 机器断电之后心跳停了，用量冻在关机额度上，每轮巡检都会再命中同一条线。
+// 有这个标记才不会每 30 秒重发一次 poweroff。
+func (s *Store) MarkPoweroff(nodeID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.db.Nodes {
+		if s.db.Nodes[i].ID == nodeID {
+			s.db.Nodes[i].PoweroffAt = time.Now().Unix()
+			s.db.Nodes[i].Status = StatusPoweredOff
+			_ = s.save()
+			return
+		}
+	}
+}
+
 // SetGroupLowNodes 记下「只剩两台」这个告警发过没有
 func (s *Store) SetGroupLowNodes(groupID int64, v bool) {
 	s.mu.Lock()
@@ -1285,7 +1327,10 @@ func (s *Store) ResetNodeCycle(nodeID int64) {
 			// 而不是等下一跳再对齐（那样会把清零后新涨的量也吞掉）。
 			s.db.Nodes[i].CycleStartPending = true
 			s.db.Nodes[i].LastCycleAt = time.Now().Unix()
-			if s.db.Nodes[i].Status == StatusExhausted {
+			// 新周期从 0 开始，上一轮关机的标记必须一起清掉，
+			// 否则这台开机回来也永远不会再被关机额度管到。
+			s.db.Nodes[i].PoweroffAt = 0
+			if s.db.Nodes[i].Status == StatusExhausted || s.db.Nodes[i].Status == StatusPoweredOff {
 				s.db.Nodes[i].Status = StatusStandby
 			}
 			_ = s.save()

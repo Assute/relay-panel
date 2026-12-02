@@ -28,14 +28,11 @@ type sshTarget struct {
 	HostKey string // 已记录的指纹，空表示首次连接
 }
 
-// runInstallScript 登录目标机，把安装脚本从标准输入喂给 bash。
+// dialSSH 连上目标机，顺带把实际主机指纹带回去。
 //
-// 不走 sftp 是有意的：x/crypto/ssh 自带 session 的 stdin，
-// 少引一个 sftp 依赖，也少一处要处理权限的地方。
-//
-// 如果面板里嵌了对应架构的节点二进制，会先推上去再用它装；
-// 没嵌就退回老路——让目标机自己去面板的 /dl/ 下载。
-func runInstallScript(t sshTarget, script, scriptArgs string, timeout time.Duration) (output, hostKey string, err error) {
+// 指纹记录在凭据里：第一次连是空，记下来之后每次都要对得上，
+// 对不上就说明这台不是原来那台（或中间有人截），直接拒绝。
+func dialSSH(t sshTarget) (*ssh.Client, string, error) {
 	var fp string
 	cfg := &ssh.ClientConfig{
 		User:    t.User,
@@ -53,7 +50,40 @@ func runInstallScript(t sshTarget, script, scriptArgs string, timeout time.Durat
 	addr := net.JoinHostPort(t.Host, strconv.Itoa(t.Port))
 	client, err := ssh.Dial("tcp", addr, cfg)
 	if err != nil {
-		return "", fp, fmt.Errorf("连接 %s 失败: %w", addr, err)
+		return nil, fp, fmt.Errorf("连接 %s 失败: %w", addr, err)
+	}
+	return client, fp, nil
+}
+
+// pickCredFrom 找这台机器该用哪份 SSH 凭据。三级回退：
+//
+//  1. 节点上记的 CredID —— 最准，换了 IP 也能找回自己那一条
+//  2. 当前 IP —— 没记 CredID 的老节点，IP 没变就靠这个
+//  3. 最近用过的那份密码 —— 自用机器通常同一个 root 密码
+//
+// 都没有就返回 nil，让调用方报错。
+// 放在包级而不是 API 上：调度器关机也要用，它手上只有 store。
+func pickCredFrom(st *Store, n *Node) *Cred {
+	if c := st.CredByID(n.CredID); c != nil && c.Password != "" {
+		return c
+	}
+	if c := st.CredByIP(n.IP); c != nil && c.Password != "" {
+		return c
+	}
+	return st.LastCred()
+}
+
+// runInstallScript 登录目标机，把安装脚本从标准输入喂给 bash。
+//
+// 不走 sftp 是有意的：x/crypto/ssh 自带 session 的 stdin，
+// 少引一个 sftp 依赖，也少一处要处理权限的地方。
+//
+// 如果面板里嵌了对应架构的节点二进制，会先推上去再用它装；
+// 没嵌就退回老路——让目标机自己去面板的 /dl/ 下载。
+func runInstallScript(t sshTarget, script, scriptArgs string, timeout time.Duration) (output, hostKey string, err error) {
+	client, fp, err := dialSSH(t)
+	if err != nil {
+		return "", fp, err
 	}
 	defer client.Close()
 
@@ -136,6 +166,54 @@ func pushBinary(client *ssh.Client, data []byte, dest string) error {
 	return nil
 }
 
+// poweroffScript 关机脚本。
+//
+// poweroff 会连带把这条 SSH 会话一起杀掉。前台跑的话面板只能拿到 EOF，
+// 分不清是「关成功了」还是「连接被掐了」，所以丢到后台、等两秒再关，
+// 让面板先拿到干净的退出码。
+//
+// 关之前先 sync：节点把账本写在 /var/lib/relay/nic.state，
+// 不落盘就断电会丢掉最后一段计数，下次开机用量会往回跳。
+const poweroffScript = `sync
+nohup sh -c 'sleep 2; poweroff' >/dev/null 2>&1 &
+echo "关机命令已下发"
+`
+
+// runPoweroff 登上去把机器关掉。用于「关机额度」到线时硬停流量。
+func runPoweroff(t sshTarget, timeout time.Duration) (output, hostKey string, err error) {
+	client, fp, err := dialSSH(t)
+	if err != nil {
+		return "", fp, err
+	}
+	defer client.Close()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		return "", fp, fmt.Errorf("打开会话失败: %w", err)
+	}
+	defer sess.Close()
+
+	var buf bytes.Buffer
+	sess.Stdout = &buf
+	sess.Stderr = &buf
+	sess.Stdin = strings.NewReader(poweroffScript)
+
+	done := make(chan error, 1)
+	go func() { done <- sess.Run("bash -s") }()
+
+	select {
+	case runErr := <-done:
+		out := buf.String()
+		if runErr != nil {
+			return out, fp, fmt.Errorf("关机脚本退出异常: %w", runErr)
+		}
+		return out, fp, nil
+	case <-time.After(timeout):
+		_ = sess.Close()
+		return buf.String(), fp, fmt.Errorf("关机超时（%s）", timeout)
+	}
+}
+
 // updateScript 只换二进制，配置和账本一律不碰。
 //
 // 和安装脚本的区别就在这：安装要重写 /etc/relay/config.json、要清
@@ -177,24 +255,9 @@ fi
 
 // runNodeUpdate 把面板里的节点二进制推到目标机并重启服务。
 func runNodeUpdate(t sshTarget, timeout time.Duration) (output, hostKey string, err error) {
-	var fp string
-	cfg := &ssh.ClientConfig{
-		User:    t.User,
-		Auth:    []ssh.AuthMethod{ssh.Password(t.Pass)},
-		Timeout: 15 * time.Second,
-		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			fp = ssh.FingerprintSHA256(key)
-			if t.HostKey != "" && t.HostKey != fp {
-				return fmt.Errorf("主机指纹变了（记录的 %s，实际 %s），可能不是原来那台", t.HostKey, fp)
-			}
-			return nil
-		},
-	}
-
-	addr := net.JoinHostPort(t.Host, strconv.Itoa(t.Port))
-	client, err := ssh.Dial("tcp", addr, cfg)
+	client, fp, err := dialSSH(t)
 	if err != nil {
-		return "", fp, fmt.Errorf("连接 %s 失败: %w", addr, err)
+		return "", fp, err
 	}
 	defer client.Close()
 
