@@ -318,9 +318,7 @@ func (a *API) listNodes(w http.ResponseWriter, r *http.Request) {
 			// 从没上报过的节点，显示「0 GB」会让人以为统计正常只是没流量，
 			// 实际是根本没数据。前端拿这个标志区分。
 			"never_reported": n.LastSeen == 0,
-			// 两条用量线的生效值（GB）。节点上存的是覆盖值，0 表示走默认，
-			// 还会被配额压一道——算好的结果直接下发，省得前端再推一遍同样的规则。
-			"switch_gb":   switchLimit(&n) / gib,
+			// 关机线的生效值（GB）。切换线就是配额本身，不用再下发一遍。
 			"shutdown_gb": shutdownLimit(&n) / gib,
 		})
 	}
@@ -338,9 +336,9 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		IP       string `json:"ip"`
 		Iface    string `json:"iface"`
 		BillMode string `json:"bill_mode"`
-		QuotaGB  int64  `json:"quota_gb"`
-		// SwitchGB / ShutdownGB 两条用量线，0 = 用默认（180 / 189）
-		SwitchGB   int64 `json:"switch_gb"`
+		// QuotaGB 切换额度：用量到这个数就切走（按商家上限减一点填）
+		QuotaGB int64 `json:"quota_gb"`
+		// ShutdownGB 关机额度，0 = 用默认（189）
 		ShutdownGB int64 `json:"shutdown_gb"`
 		IsBackup   bool  `json:"is_backup"`
 		Role       string `json:"role"`
@@ -356,19 +354,13 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "名称必填"})
 		return
 	}
-	if in.SwitchGB > 0 || in.ShutdownGB > 0 {
-		sw, sd := in.SwitchGB, in.ShutdownGB
-		if sw <= 0 {
-			sw = DefaultSwitchGB
-		}
-		if sd <= 0 {
-			sd = DefaultShutdownGB
-		}
-		if sd <= sw {
-			writeJSON(w, 400, map[string]string{
-				"error": "关机额度必须大于切换额度，否则等于跳过切换直接断电"})
-			return
-		}
+	// 只拦「明确填了、但不大于切换线」的情况。
+	// 留空走默认 189 时如果配额本来就不低于 189，那就当这台不要关机线——
+	// 他填的切换线已经顶到商家上限了，没有余量可留，拦下来等于不让他建节点。
+	if in.ShutdownGB > 0 && in.QuotaGB > 0 && in.ShutdownGB <= in.QuotaGB {
+		writeJSON(w, 400, map[string]string{
+			"error": "关机额度必须大于切换额度，否则等于跳过切换直接断电"})
+		return
 	}
 	// IP 可以留空：节点首次心跳时面板会从连接里识别并自动填入
 	order := 0
@@ -384,7 +376,6 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		Iface:             in.Iface,
 		BillMode:          in.BillMode,
 		QuotaBytes:        in.QuotaGB * 1024 * 1024 * 1024,
-		SwitchBytes:       in.SwitchGB * 1024 * 1024 * 1024,
 		ShutdownBytes:     in.ShutdownGB * 1024 * 1024 * 1024,
 		SortOrder:         order,
 		ProbeTargetCustom: strings.TrimSpace(in.ProbeTarget),
@@ -477,8 +468,7 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 		IsBackup  *bool  `json:"is_backup"`
 		// ProbeTarget 指针：区分「没传」和「传了空字符串（清空自定义目标）」
 		ProbeTarget *string `json:"probe_target_custom"`
-		// SwitchGB / ShutdownGB 同理：nil = 不改，0 = 恢复默认（180 / 189）
-		SwitchGB   *int64 `json:"switch_gb"`
+		// ShutdownGB 同理：nil = 不改，0 = 恢复默认（189）
 		ShutdownGB *int64 `json:"shutdown_gb"`
 	}
 	if err := readJSON(r, &in); err != nil {
@@ -489,13 +479,6 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 	if in.ProbeTarget != nil {
 		n.ProbeTargetCustom = strings.TrimSpace(*in.ProbeTarget)
 	}
-	if in.SwitchGB != nil {
-		if *in.SwitchGB < 0 {
-			writeJSON(w, 400, map[string]string{"error": "切换额度不能是负数"})
-			return
-		}
-		n.SwitchBytes = *in.SwitchGB * 1024 * 1024 * 1024
-	}
 	if in.ShutdownGB != nil {
 		if *in.ShutdownGB < 0 {
 			writeJSON(w, 400, map[string]string{"error": "关机额度不能是负数"})
@@ -503,30 +486,17 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 		}
 		n.ShutdownBytes = *in.ShutdownGB * 1024 * 1024 * 1024
 	}
-	// 两条线都落定之后再校验顺序。比的是「填进去的意图」而不是算出来的生效值：
-	// 配额很小的时候两条线会被一起压到配额上，那不是用户填错，不该拦。
-	// nil = 这次没动它，取节点上现有的值（0 表示走默认）。
-	if in.SwitchGB != nil || in.ShutdownGB != nil {
-		toGB := func(v int64) int64 {
-			if v <= 0 {
-				return 0
-			}
-			return v / (1024 * 1024 * 1024)
-		}
-		eff := func(v int64, dflt int64) int64 {
-			if v > 0 {
-				return v
-			}
-			return dflt
-		}
-		sw := eff(toGB(n.SwitchBytes), DefaultSwitchGB)
-		sd := eff(toGB(n.ShutdownBytes), DefaultShutdownGB)
-		if sd <= sw {
-			writeJSON(w, 400, map[string]string{
-				"error": "关机额度必须大于切换额度（现在填的是切换 " + itoa(int(sw)) +
-					"G、关机 " + itoa(int(sd)) + "G）"})
-			return
-		}
+	if in.QuotaGB > 0 {
+		n.QuotaBytes = in.QuotaGB * 1024 * 1024 * 1024
+	}
+	// 两条线的顺序在改完值之后校验。只拦「明确填了关机额度、但不大于切换线」，
+	// 留空走默认 189 的场合如果配额顶到了 189 以上，那就是这台不要关机线，
+	// 界面上会显示「—」，不在这里拦。
+	if in.ShutdownGB != nil && *in.ShutdownGB > 0 && n.QuotaBytes > 0 && n.ShutdownBytes <= n.QuotaBytes {
+		writeJSON(w, 400, map[string]string{
+			"error": "关机额度必须大于切换额度（切换 " + humanBytes(n.QuotaBytes) +
+				"，关机 " + humanBytes(n.ShutdownBytes) + "）"})
+		return
 	}
 	if in.IsBackup != nil {
 		n.IsBackup = *in.IsBackup
@@ -542,9 +512,6 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.BillMode != "" {
 		n.BillMode = in.BillMode
-	}
-	if in.QuotaGB > 0 {
-		n.QuotaBytes = in.QuotaGB * 1024 * 1024 * 1024
 	}
 	if in.SortOrder != 0 {
 		n.SortOrder = in.SortOrder

@@ -80,10 +80,9 @@ type Node struct {
 	Role    string `json:"role"`
 	Forward bool   `json:"forward"` // 本机是否跑转发器
 
-	QuotaBytes    int64 `json:"quota_bytes"`
-	// SwitchBytes 切换额度：用量到这个数就把域名切到下一台。0 = 用默认（180GB）。
-	// 和 QuotaBytes 分开是因为配额是商家给的上限，而「什么时候该走」是自己的策略。
-	SwitchBytes int64 `json:"switch_bytes"`
+	// QuotaBytes 切换额度：用量到这个数就把域名切到下一台。0 = 不限量。
+	// 这就是「这台机器还能跑多少」，按商家给的上限留点余量填。
+	QuotaBytes int64 `json:"quota_bytes"`
 	// ShutdownBytes 关机额度：用量到这个数就把这台机器直接断电。0 = 用默认（189GB）。
 	// 切换只改 DNS，旧机器上的 relay-node 照跑，存量长连接不认 DNS，
 	// 拦不住最后那几 GB —— 只有关机拦得住。

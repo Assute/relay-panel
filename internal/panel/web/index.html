@@ -453,9 +453,9 @@ function usageCell(x){
     return `<span class="dim">— 未上报</span>
       <div class="sm dim">等节点第一次心跳</div>`;
   }
-  // 两条线都是面板算好的生效值：留空走默认 180/189，超过配额会被压到配额
-  const sw = x.switch_gb || 0, sd = x.shutdown_gb || 0;
-  const lines = `<div class="sm dim mono">切 ${sw?sw+'G':'—'} · 关 ${sd?sd+'G':'—'}</div>`;
+  // 配额本身就是切换线，不用再写一遍；只在下面标出关机线
+  const sd = x.shutdown_gb || 0;
+  const lines = `<div class="sm dim mono">关机额度 ${sd?sd+'G':'—'}</div>`;
   return `${gb(n.used_bytes)} / ${gb(n.quota_bytes)}
     <div class="sm dim">${pct(n.used_bytes,n.quota_bytes).toFixed(1)}%</div>${bar(n.used_bytes,n.quota_bytes)}
     ${lines}
@@ -1338,19 +1338,15 @@ function dlgNode(id){
       <option value="rx" ${n&&n.bill_mode==='rx'?'selected':''}>只算入向</option>
     </select>
     <div class="hint">绝大多数商家只算上传（出向）。选错了用量会差一倍。</div>
-    <label>本机流量配额（GB）</label>
-    <input id="n_quota" type="number" value="${n?Math.round(n.quota_bytes/1073741824):200}">
-    <div class="hint">按商家后台填，这是商家给的上限，不会触发任何动作。</div>
-
     <label>切换额度（GB）</label>
-    <input id="n_switch" type="number" value="${n?(n.switch_bytes?Math.round(n.switch_bytes/1073741824):''):''}" placeholder="留空 = 180">
-    <div class="hint">用量到这个数就把域名切到下一台。留空用默认 <b>180</b>。<br>
-      切换只改 DNS，已经在跑的长连接还走在旧机器上，所以后面还有一条关机线。</div>
+    <input id="n_quota" type="number" value="${n?Math.round(n.quota_bytes/1073741824):180}">
+    <div class="hint">用量到这个数就把域名切到下一台。按商家给的上限留点余量填，比如 200G 的机器填 <b>180</b>。<br>
+      切换只改 DNS，已经在跑的长连接还走在旧机器上，所以下面还有一条关机线。</div>
 
     <label>关机额度（GB）</label>
     <input id="n_shutdown" type="number" value="${n?(n.shutdown_bytes?Math.round(n.shutdown_bytes/1073741824):''):''}" placeholder="留空 = 189">
     <div class="hint">用量到这个数就 SSH 登上去 <b>poweroff</b>，硬停流量，防止跑过商家配额。<br>
-      留空用默认 <b>189</b>。必须大于切换额度；两个都留空就是 180 切、189 关。</div>
+      留空用默认 <b>189</b>，必须大于上面的切换额度。</div>
 
     <label>连通性探测目标（可选）</label>
     <input id="n_probe" type="text" value="${n?esc(n.probe_target_custom||''):''}" placeholder="留空 = 联通 + 移动双线默认">
@@ -1381,15 +1377,15 @@ async function saveNode(id){
     bill_mode: $('#n_bill').value,
     quota_gb: parseInt($('#n_quota').value||'0',10),
     // 留空就是「用默认」，所以空串要发 0 而不是 NaN
-    switch_gb: parseInt($('#n_switch').value||'0',10)||0,
     shutdown_gb: parseInt($('#n_shutdown').value||'0',10)||0,
     is_backup: !!$('#n_backup')?.checked,
     probe_target_custom: ($('#n_probe')?.value||'').trim(),
   };
   if($('#n_order')) body.sort_order = parseInt($('#n_order').value||'0',10);
   if(!body.name){ alert('名称必填'); return; }
-  if(body.switch_gb && body.shutdown_gb && body.shutdown_gb <= body.switch_gb){
-    alert('关机额度必须大于切换额度，否则等于跳过切换直接断电'); return;
+  // 只有明确填了关机额度才校验；留空走默认 189，配额顶到 189 以上就是这台不要关机线
+  if(body.shutdown_gb > 0 && body.quota_gb > 0 && body.shutdown_gb <= body.quota_gb){
+    alert('关机额度必须大于切换额度'); return;
   }
   try{
     if(id){

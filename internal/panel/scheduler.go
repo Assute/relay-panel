@@ -80,51 +80,50 @@ func (s *Scheduler) tick() {
 	}
 }
 
-// 两条用量线，单位 GB，都可以按节点单独改。
+// 两条用量线，单位 GB。
 //
-// 切换额度：到线就把域名换到下一台。默认 180，给 200G 的机器留 20G 余量——
-// 换 DNS 只能影响新连接，已经在跑的长连接照旧走在旧机器上。
+// 切换额度（就是节点上的「配额」）：到线就把域名换到下一台。默认 180，
+// 给商家 200G 的机器留 20G 余量——换 DNS 只能影响新连接，
+// 已经在跑的长连接照旧走在旧机器上。
 //
-// 关机额度：到线就把这台机器断电。默认 189，比商家配额早 11G。
+// 关机额度：到线就把这台机器断电。默认 189，比商家配额早一点。
 // 这条线存在的唯一理由是切换拦不住存量连接：旧机器上的 relay-node 不会因为
 // DNS 变了就停，用量会一路涨到商家那边掐掉为止。断电才是硬停。
 const (
-	DefaultSwitchGB   = 180
+	// DefaultShutdownGB 新建节点的关机额度默认值。
+	// 切换额度没有默认——它就是从商家上限里自己减出来的那个数，
+	// 由人在节点上填（界面新建时预填 180 只是省得手打）。
 	DefaultShutdownGB = 189
 )
 
 const gib int64 = 1024 * 1024 * 1024
 
 // switchLimit 返回切换额度（字节）。0 表示这台不按用量切。
+//
+// 直接就是 QuotaBytes：配额和切换线是同一个数，不存在「配额」和
+// 「什么时候该走」两个概念——当初拆成两个，界面上就成了两个框，
+// 填一个还得想另一个，纯属自找麻烦。
 func switchLimit(n *Node) int64 {
 	if n.QuotaBytes <= 0 {
 		return 0 // 不限量：永远不因为用量切走
 	}
-	lim := n.SwitchBytes
-	if lim <= 0 {
-		lim = DefaultSwitchGB * gib
-	}
-	// 配额比默认线还小：以配额为准，不然这条线永远触发不到
-	if lim > n.QuotaBytes {
-		lim = n.QuotaBytes
-	}
-	return lim
+	return n.QuotaBytes
 }
 
 // shutdownLimit 返回关机额度（字节）。0 表示这台没有关机线。
+//
+// 不拿配额来压：配额就是切换线，压一道必然压成相等，
+// 结果永远是「没有关机线」，这条线等于白加。
 //
 // 关机线必须晚于切换线：反过来会先断电再换域名，那一小段时间域名指着
 // 一台已经关掉的机器，等于自己造了一次故障。
 func shutdownLimit(n *Node) int64 {
 	if n.QuotaBytes <= 0 {
-		return 0
+		return 0 // 不限量的机器不关机：不知道商家上限，关了反而是猜
 	}
 	lim := n.ShutdownBytes
 	if lim <= 0 {
 		lim = DefaultShutdownGB * gib
-	}
-	if lim > n.QuotaBytes {
-		lim = n.QuotaBytes
 	}
 	if lim <= switchLimit(n) {
 		return 0

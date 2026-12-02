@@ -111,7 +111,7 @@ func TestOnlyBackupLeft(t *testing.T) {
 	}
 }
 
-// 切换判定走的是切换额度（默认 180），不是配额本身
+// 切换判定就是配额：配额填多少，到多少切
 func TestSwitchDue(t *testing.T) {
 	const G = int64(1024 * 1024 * 1024)
 	cases := []struct {
@@ -119,11 +119,10 @@ func TestSwitchDue(t *testing.T) {
 		n    Node
 		want bool
 	}{
-		{"200G 机器 179G 不切", Node{QuotaBytes: 200 * G, UsedBytes: 179 * G}, false},
-		{"200G 机器 180G 到线", Node{QuotaBytes: 200 * G, UsedBytes: 180 * G}, true},
-		{"200G 机器 199G 到线", Node{QuotaBytes: 200 * G, UsedBytes: 199 * G}, true},
-		{"覆盖到 170G，175G 就该切", Node{QuotaBytes: 200 * G, SwitchBytes: 170 * G, UsedBytes: 175 * G}, true},
-		{"配额 95G：线压到 95G", Node{QuotaBytes: 95 * G, UsedBytes: 95 * G}, true},
+		{"填 180：179G 不切", Node{QuotaBytes: 180 * G, UsedBytes: 179 * G}, false},
+		{"填 180：180G 到线", Node{QuotaBytes: 180 * G, UsedBytes: 180 * G}, true},
+		{"填 175：176G 到线", Node{QuotaBytes: 175 * G, UsedBytes: 176 * G}, true},
+		{"填 95：95G 到线", Node{QuotaBytes: 95 * G, UsedBytes: 95 * G}, true},
 		{"不限量永不按用量切", Node{UsedBytes: 9999 * G}, false},
 	}
 	for _, c := range cases {
@@ -134,44 +133,41 @@ func TestSwitchDue(t *testing.T) {
 	}
 }
 
-// 两条用量线：切换默认 180、关机默认 189，都能按节点覆盖，且不许越过配额
+// 两条线：配额就是切换线，关机线默认 189，不许被配额压成相等
 func TestUsageLimits(t *testing.T) {
 	const G = int64(1024 * 1024 * 1024)
 
-	// 默认值：200G 的机器 180 切、189 关
-	n := &Node{QuotaBytes: 200 * G}
+	// 200G 的机器填 180：180 切、189 关
+	n := &Node{QuotaBytes: 180 * G}
 	if got := switchLimit(n); got != 180*G {
-		t.Fatalf("默认切换额度应为 180G，实际 %dG", got/G)
+		t.Fatalf("切换额度应等于配额 180G，实际 %dG", got/G)
 	}
 	if got := shutdownLimit(n); got != 189*G {
 		t.Fatalf("默认关机额度应为 189G，实际 %dG", got/G)
 	}
 
-	// 单独覆盖，两个互不影响
-	over := &Node{QuotaBytes: 200 * G, SwitchBytes: 170 * G, ShutdownBytes: 195 * G}
-	if got := switchLimit(over); got != 170*G {
-		t.Fatalf("覆盖后切换额度应为 170G，实际 %dG", got/G)
-	}
+	// 单独覆盖关机额度
+	over := &Node{QuotaBytes: 180 * G, ShutdownBytes: 195 * G}
 	if got := shutdownLimit(over); got != 195*G {
 		t.Fatalf("覆盖后关机额度应为 195G，实际 %dG", got/G)
 	}
 
-	// 配额比默认线小：两条线都压到配额，压在一条上就没有关机线
+	// 小配额：切换线跟着降，关机线默认 189 比它大，照样成立
 	small := &Node{QuotaBytes: 95 * G}
 	if got := switchLimit(small); got != 95*G {
-		t.Fatalf("95G 机器切换额度应压到 95G，实际 %dG", got/G)
+		t.Fatalf("95G 机器切换额度应为 95G，实际 %dG", got/G)
 	}
-	if got := shutdownLimit(small); got != 0 {
-		t.Fatalf("两条线被压成一条时应没有关机线，实际 %dG", got/G)
+	if got := shutdownLimit(small); got != 189*G {
+		t.Fatalf("关机线不该被配额压顶，应为 189G，实际 %dG", got/G)
 	}
 
 	// 关机线不晚于切换线：等于没有关机线，免得先断电再换域名
-	same := &Node{QuotaBytes: 200 * G, SwitchBytes: 190 * G, ShutdownBytes: 190 * G}
+	same := &Node{QuotaBytes: 190 * G, ShutdownBytes: 190 * G}
 	if got := shutdownLimit(same); got != 0 {
 		t.Fatalf("关机线等于切换线时应视为没有，实际 %dG", got/G)
 	}
 
-	// 不限量：两条线都不存在，永远不会因为用量被动
+	// 不限量：两条线都不存在
 	free := &Node{}
 	if switchLimit(free) != 0 || shutdownLimit(free) != 0 {
 		t.Fatalf("不限量节点不该有切换线或关机线")
@@ -193,7 +189,7 @@ func TestShutdownAtLimit(t *testing.T) {
 	mk := func(name string, order int, used int64) *Node {
 		n, err := st.CreateNode(Node{
 			GroupID: g.ID, Name: name, Token: "tok-" + name, IP: "10.0.0." + itoa(order),
-			QuotaBytes: 200 * G, SortOrder: order, LastSeen: now,
+			QuotaBytes: 180 * G, SortOrder: order, LastSeen: now,
 			UsedBytes: used, Status: StatusStandby,
 		})
 		if err != nil {
@@ -243,11 +239,11 @@ func TestShutdownOnDrainedNode(t *testing.T) {
 	now := time.Now().Unix()
 	cur, _ := st.CreateNode(Node{
 		GroupID: g.ID, Name: "cur", Token: "t1", IP: "10.0.0.1", SortOrder: 1,
-		QuotaBytes: 200 * G, LastSeen: now, UsedBytes: 181 * G, Status: StatusOnline,
+		QuotaBytes: 180 * G, LastSeen: now, UsedBytes: 181 * G, Status: StatusOnline,
 	})
 	old, _ := st.CreateNode(Node{
 		GroupID: g.ID, Name: "old", Token: "t2", IP: "10.0.0.2", SortOrder: 2,
-		QuotaBytes: 200 * G, LastSeen: now, UsedBytes: 189 * G, Status: StatusDraining,
+		QuotaBytes: 180 * G, LastSeen: now, UsedBytes: 189 * G, Status: StatusDraining,
 	})
 	st.SetCurrentNode(g.ID, cur.ID)
 
@@ -276,7 +272,7 @@ func TestCycleResetClearsPoweroff(t *testing.T) {
 	g, _ := st.CreateGroup(Group{Name: "g1", DNSName: "t.example.com", DNSTTL: 60})
 	n, _ := st.CreateNode(Node{
 		GroupID: g.ID, Name: "a", Token: "t1", IP: "10.0.0.1",
-		QuotaBytes: 200 * G, UsedBytes: 189 * G, Status: StatusStandby,
+		QuotaBytes: 180 * G, UsedBytes: 189 * G, Status: StatusStandby,
 	})
 	st.MarkPoweroff(n.ID)
 	if got := st.Node(n.ID); got.PoweroffAt == 0 || got.Status != StatusPoweredOff {
