@@ -490,18 +490,20 @@ func (a *API) patchNode(w http.ResponseWriter, r *http.Request) {
 	// 换网卡 = 换了一把完全无关的计数器；改计费口径 = 节点端的累计从 0 重新算。
 	// 这两种情况都必须把面板这侧的账一起归零，否则面板上的数字和服务器上的
 	// /proc/net/dev 永远差一个定值，看着就像「算错了」。
-	recal := (in.Iface != "" && in.Iface != old.Iface) ||
-		(in.BillMode != "" && in.BillMode != old.BillMode)
+		// 换网卡或改计费口径不再清零。
+	// 账本在节点上，出站/入站两路累计分开存着：
+	// 改口径只是换一下用哪一路，换网卡则把基准重新对齐、累计接着涨。
+	// 这里只记一笔日志，方便以后对账时知道哪天改过。
 	if err := a.store.UpdateNode(n); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
-	if recal {
-		a.store.ResetNodeAccounting(n.ID)
-		log.Printf("node %d (%s): 网卡 %q->%q 口径 %q->%q，本周期统计从 0 重算",
+	if (in.Iface != "" && in.Iface != old.Iface) ||
+		(in.BillMode != "" && in.BillMode != old.BillMode) {
+		log.Printf("node %d (%s): 网卡 %q->%q 口径 %q->%q（用量不清零）",
 			n.ID, n.Name, old.Iface, n.Iface, old.BillMode, n.BillMode)
 	}
-	// 改的正好是当前节点、而且 IP 变了：DNS 必须立刻跟上，否则域名还指着旧地址
+	// 改的是当前节点、且 IP 变了：DNS 得跟着换，否则域名还指着旧地址
 	if old.IP != n.IP {
 		if g := a.store.Group(n.GroupID); g != nil && g.CurrentNode == n.ID {
 			if err := a.dns.SetA(g, n.IP, g.DNSTTL); err != nil {
@@ -1271,6 +1273,9 @@ type beatReq struct {
 	Iface       string `json:"iface"`
 	NicAcc      int64  `json:"nic_acc"`
 	CycleStart  int64  `json:"cycle_start"`
+	UsedBytes   *int64 `json:"used_bytes,omitempty"`
+	NicRx       int64  `json:"nic_rx,omitempty"`
+	NicTx       int64  `json:"nic_tx,omitempty"`
 	RelayAcc    int64  `json:"relay_acc"`
 	Version     int64  `json:"version"`
 	// Agent 节点端构建标识，面板上直接显示，省得每次都登机器看日志
@@ -1301,8 +1306,8 @@ type beatResp struct {
 	SessionKey string       `json:"session_key,omitempty"`
 	Iface      string       `json:"iface,omitempty"`
 	BillMode   string       `json:"bill_mode,omitempty"`
-	// CycleStart 非 0 表示「把本周期起点改成这个值」，节点会写进自己的 state
-	CycleStart *int64        `json:"cycle_start,omitempty"`
+	// ResetCycle 面板要求把本周期起点推到当前
+	ResetCycle bool `json:"reset_cycle,omitempty"`
 	ProbeTarget string      `json:"probe_target"`
 	Config     *agentConfig `json:"config,omitempty"`
 }
@@ -1458,10 +1463,13 @@ func (a *API) agentBeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	before := a.store.Node(nodeID)
-	ver, setCycle := a.store.AcceptBeat(Beat{
+	ver, resetCycle := a.store.AcceptBeat(Beat{
 		NodeID:     nodeID,
 		NicAcc:     in.NicAcc,
 		CycleStart: in.CycleStart,
+		Used:       in.UsedBytes,
+		NicRx:      in.NicRx,
+		NicTx:      in.NicTx,
 		RelayAcc:   in.RelayAcc,
 		Version:    in.Version,
 		Agent:      in.Agent,
@@ -1479,10 +1487,9 @@ func (a *API) agentBeat(w http.ResponseWriter, r *http.Request) {
 	if fresh {
 		resp.SessionKey = newKey
 	}
-	// 面板算出的周期起点，让节点抄到自己的 state 里。
-	// 下次节点被删了重加，它把起点报回来，用量就不用从 0 重算。
-	// nil = 不动，传 0 表示清掉（计数器归零过）。
-	resp.CycleStart = setCycle
+	// 面板要求重置（月度到点 / 人工清零）：让节点把自己的起点推到当前。
+	// 账本在节点上，所以面板只发信号，不发数值。
+	resp.ResetCycle = resetCycle
 	n := a.store.Node(nodeID)
 	if n == nil {
 		writeJSON(w, 410, beatResp{OK: false, Err: "node_gone"})

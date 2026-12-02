@@ -275,16 +275,14 @@ func TestBeatOverHTTP(t *testing.T) {
 	beat(6*GiB+50*MiB, "清零后 +50MiB")
 	check(50*MiB, "清零后 +50MiB")
 
-	// 改计费口径：节点端换了口径，面板这侧必须重新对齐
+	// 改计费口径不再清零：账本在节点上，出站/入站两路累计分开存，
+	// 改口径只是换一下用哪一路。改完用量保持不动。
 	sid := loginSID(t, srv.URL, "admin", "testpw")
 	patchNodeHTTP(t, srv.URL, sid, n.ID, `{"bill_mode":"both"}`)
-	check(0, "改口径")
+	check(50*MiB, "改口径后不清零")
 
-	beat(2*GiB, "改口径后首跳")
-	check(0, "改口径后首跳")
-
-	beat(2*GiB+30*MiB, "改口径后 +30MiB")
-	check(30*MiB, "改口径后 +30MiB")
+	beat(6*GiB+80*MiB, "改口径后 +30MiB")
+	check(80*MiB, "改口径后 +30MiB")
 
 	// 节点重装：计数器从 0 开始
 	beat(0, "重装首跳")

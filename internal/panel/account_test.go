@@ -227,18 +227,46 @@ func TestFreshNodeAlignsFirstBeat(t *testing.T) {
 	}
 }
 
-// 周期重置后节点必须拿到新起点，否则它会把旧起点报回来把用量顶回去
-func TestResetTellsNodeNewStart(t *testing.T) {
+// 周期重置后要给节点一个「重置」信号，让它把自己的起点推到当前
+func TestResetTellsNodeToReset(t *testing.T) {
 	s, id := newTestStore(t)
 	const acc = int64(80 << 30)
 	s.AcceptBeat(Beat{NodeID: id, NicAcc: acc, CycleStart: 10 << 30})
 
 	s.ResetNodeCycle(id)
-	_, setCycle := s.AcceptBeat(Beat{NodeID: id, NicAcc: acc, CycleStart: 10 << 30})
-	if setCycle == nil || *setCycle != acc {
-		t.Fatalf("重置后应下发新起点 %d，实际 %v", acc, setCycle)
+	_, reset := s.AcceptBeat(Beat{NodeID: id, NicAcc: acc, CycleStart: 10 << 30})
+	if !reset {
+		t.Fatal("重置后应下发 reset_cycle 信号")
 	}
 	if got := s.Node(id); got.UsedBytes != 0 {
 		t.Fatalf("重置后用量应 0，实际 %d", got.UsedBytes)
+	}
+	// 信号只发一次
+	if _, again := s.AcceptBeat(Beat{NodeID: id, NicAcc: acc, CycleStart: 10 << 30}); again {
+		t.Fatal("reset 信号不应重复下发")
+	}
+}
+
+// 节点自己报用量时，面板直接存，不再拿两个原始值去减
+func TestNodeReportedUsageWins(t *testing.T) {
+	s, id := newTestStore(t)
+	used := int64(42 << 30)
+	s.AcceptBeat(Beat{NodeID: id, NicAcc: 100 << 30, NicRx: 60 << 30, NicTx: 40 << 30, Used: &used})
+	if got := s.Node(id); got.UsedBytes != used {
+		t.Fatalf("应直接采信节点报的用量 %d，实际 %d", used, got.UsedBytes)
+	}
+
+	// 删了重加：新记录第一次心跳就拿到真实用量，不会归零
+	if err := s.DeleteNode(id); err != nil {
+		t.Fatal(err)
+	}
+	n2, err := s.CreateNode(Node{GroupID: 1, Name: "x", IP: "9.9.9.9", Token: "t2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	used2 := int64(50 << 30)
+	s.AcceptBeat(Beat{NodeID: n2.ID, NicAcc: 110 << 30, Used: &used2})
+	if got := s.Node(n2.ID); got.UsedBytes != used2 {
+		t.Fatalf("重新添加后应接上 %d，实际 %d", used2, got.UsedBytes)
 	}
 }

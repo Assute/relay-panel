@@ -69,20 +69,34 @@ type NicMeter struct {
 	mu    sync.Mutex
 	iface string
 	mode  string // tx | rx | both
-	base  uint64
-	acc   uint64
-	ready bool // 基准是否已对齐；换网卡/换口径后置 false
-	// cycleStart 本周期起点（面板用 acc-cycleStart 算用量）。
-	// 存在节点自己身上，面板删了节点记录再加回来也能接着算。
-	cycleStart int64
-	state      string
+
+	// 出站/入站分开累计，都是装机以来单调递增。
+	// 不再存「按口径算好的一个数」——那个数换口径就得清零，
+	// 现在两路都在，改口径只是换一下用哪一路。
+	accRx, accTx uint64
+	// 本周期起点，同样分两路。面板要求重置时推到当前。
+	startRx, startTx uint64
+
+	baseRx, baseTx uint64 // 上一次采样的原始计数器
+	ready          bool   // 基准是否已对齐；换网卡后置 false
+
+	state string
+
+	// legacyTotal 老格式 state 里那个无法拆分的总量。
+	// 只在「读完旧文件」到「第一次真实采样」之间生效，
+	// 那会儿以及口径都按总量算，避免升级当天就把用量弄归零。
+	// 采样一次后按当时口径分配到两路，之后都是精确值。
+	legacyTotal uint64
+	legacyStart uint64
+	legacy      bool
 
 	// 实时速率用：上一次的原始计数器值和采样时刻。
-	// 累计量和速率是两回事，速率永远取 rx/tx 原始值，不受计费口径影响。
 	lastRx, lastTx uint64
 	lastAt         time.Time
 	rxBps, txBps   int64
+
 }
+
 
 // PickBusiestIface 挑当前流量最大的非回环网卡。
 // 网卡命名各发行版不同（eth0 / ens5 / enp0s3 / venet0），
@@ -140,28 +154,21 @@ func (n *NicMeter) SetIface(iface, mode string) {
 	defer n.mu.Unlock()
 	if iface != "" && iface != n.iface {
 		n.iface = iface
-		n.base = 0
-		n.ready = false // 换网卡，下次采样只对齐
-		n.lastAt = time.Time{} // 速率基准也一起重来，否则第一次差值会算成几 MB/s
+		// 换网卡：计数器换了，基准重新对齐；但累计和起点都留着，
+		// 新网卡的增量接在旧累计上面。
+		n.baseRx, n.baseTx = 0, 0
+		n.ready = false
+		n.lastAt = time.Time{}
 		n.lastRx, n.lastTx = 0, 0
 		n.rxBps, n.txBps = 0, 0
 	}
-	// 改计费口径会让 raw 突变（both -> tx 时砍掉一半），
-	// base 和 acc 都归零重新起算，否则下一次 Sample 会把整个
-	// tx 累计值当成增量加进去，用量瞬间多算几十 GB。
-	//
-	// 但 n.mode 为空表示「刚启动、还不知道上次用的是哪个口径」
-	// （老版本 state 文件没记口径）。这种只补上口径，不能清 acc——
-	// 否则每次重启都会被当成「用户改了口径」，历史用量全丢。
-	if mode != "" && n.mode != "" && mode != n.mode {
-		n.base = 0
-		n.acc = 0
-		n.ready = false
-	}
+	// 改计费口径不动任何累计值。
+	// 两路原始量都在，口径只是决定用哪一路、或者两路相加。
 	if mode != "" {
 		n.mode = mode
 	}
 }
+
 
 func (n *NicMeter) Iface() string {
 	n.mu.Lock()
@@ -177,53 +184,133 @@ func (n *NicMeter) Mode() string {
 }
 
 // Acc 返回本进程累计的字节数，也就是落盘的那个值。
+// Acc 按当前口径返回装机以来的累计字节数。
 func (n *NicMeter) Acc() uint64 {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.acc
+	return n.accLocked()
 }
 
-// Sample 返回单调递增的累计字节数
+func (n *NicMeter) accLocked() uint64 {
+	if n.legacy {
+		return n.legacyTotal
+	}
+	switch n.mode {
+	case "tx":
+		return n.accTx
+	case "rx":
+		return n.accRx
+	default:
+		return n.accRx + n.accTx
+	}
+}
+
+// Used 本周期用量（按当前口径）。面板直接存这个数，
+// 不再拿两个原始值去减。换口径时起点跟着换，所以不丢量。
+func (n *NicMeter) Used() uint64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.legacy {
+		if n.legacyTotal >= n.legacyStart {
+			return n.legacyTotal - n.legacyStart
+		}
+		return n.legacyTotal
+	}
+	var used uint64
+	if n.accRx >= n.startRx {
+		used += n.accRx - n.startRx
+	} else {
+		used += n.accRx
+	}
+	if n.accTx >= n.startTx {
+		used += n.accTx - n.startTx
+	} else {
+		used += n.accTx
+	}
+	switch n.mode {
+	case "tx":
+		if n.accTx >= n.startTx {
+			return n.accTx - n.startTx
+		}
+		return n.accTx
+	case "rx":
+		if n.accRx >= n.startRx {
+			return n.accRx - n.startRx
+		}
+		return n.accRx
+	default:
+		return used
+	}
+}
+
+// CycleStart 本周期起点（两路相加）。旧接口还在用，保留。
+func (n *NicMeter) CycleStart() int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return int64(n.startRx + n.startTx)
+}
+
+// ResetCycle 把本周期起点推到当前累计值。周期重置用。
+func (n *NicMeter) ResetCycle() {
+	n.mu.Lock()
+	if n.legacy {
+		n.legacyStart = n.legacyTotal
+	} else {
+		n.startRx, n.startTx = n.accRx, n.accTx
+	}
+	n.mu.Unlock()
+	_ = n.Persist()
+}
+
+// Counters 返回两路原始累计，用来在面板上跟 /proc/net/dev 对账。
+func (n *NicMeter) Counters() (rx, tx uint64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.legacy {
+		if n.mode == "tx" {
+			return 0, n.legacyTotal
+		}
+		if n.mode == "rx" {
+			return n.legacyTotal, 0
+		}
+		return n.legacyTotal / 2, n.legacyTotal / 2
+	}
+	return n.accRx, n.accTx
+}
+
+// Sample 采一次，返回当前口径的累计字节数。
 func (n *NicMeter) Sample() uint64 {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
 	rx, tx, err := NicCounters(n.iface)
 	if err != nil {
-		return n.acc
+		return n.accLocked()
 	}
 	n.updateRate(rx, tx)
 
-	var raw uint64
-	switch n.mode {
-	case "tx":
-		raw = tx
-	case "rx":
-		raw = rx
-	default:
-		raw = rx + tx
-	}
-
-	// 首次采样、刚换网卡、刚换口径：只对齐基准，绝不累加。
-	// 否则会把网卡开机以来的累计值整块算进本周期用量 —— 表现为
-	// 「面板用量每秒涨几 GB」，而且每轮心跳都会重来一次。
 	if !n.ready {
-		n.base = raw
+		n.baseRx, n.baseTx = rx, tx
 		n.ready = true
-		return n.acc
+		n.migrateLegacyLocked()
+		return n.accLocked()
 	}
 
-	if raw >= n.base {
-		n.acc += raw - n.base
-	} else {
-		n.acc += raw // 计数器归零（重启 / 网卡重载），从零重算
-	}
-	n.base = raw
-	return n.acc
+	n.accRx += deltaU64(n.baseRx, rx)
+	n.accTx += deltaU64(n.baseTx, tx)
+	n.baseRx, n.baseTx = rx, tx
+	return n.accLocked()
 }
 
-// updateRate 按两次采样之间的时间差算实时速率（字节/秒）。
-// 调用方必须持有 n.mu。计数器归零时差值会变负，直接按 0 处理。
+func deltaU64(prev, cur uint64) uint64 {
+	if cur >= prev {
+		return cur - prev
+	}
+	return cur // 计数器归零过（重启网卡 / 重启机器）
+}
+
+// updateRate 用两次采样的差值算实时速率（字节/秒）。
+// 调用方已持 n.mu。
 func (n *NicMeter) updateRate(rx, tx uint64) {
 	now := time.Now()
 	if !n.lastAt.IsZero() {
@@ -237,95 +324,115 @@ func (n *NicMeter) updateRate(rx, tx uint64) {
 
 func rateOf(cur, prev uint64, seconds float64) int64 {
 	if cur < prev {
-		return 0 // 计数器归零 / 换了网卡
+		return 0 // 计数器归零 / 换网卡
 	}
 	return int64(float64(cur-prev) / seconds)
 }
 
-// Rates 返回最近一次采样算出来的上下行速率（字节/秒），面板显示用。
+// Rates 返回上一次采样算出的实时速率，字节/秒。
 func (n *NicMeter) Rates() (rxBps, txBps int64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.rxBps, n.txBps
 }
 
-// Restore 从磁盘恢复累计值，以及上次用的计费口径。
-//
-// 口径必须一起恢复：进程重启时 NewNicMeter 把 mode 初始化成 "both"，
-// 而面板下发的可能是 "tx"——SetIface 看到不一样就当成「用户改了口径」，
-// 直接把 acc 清零。结果就是每重启一次丢一次历史用量，
-// 面板上表现为「更新完流量被清零了」。
+// Restore 从磁盘恢复。新格式存出站/入站两路累计和起点；
+// 老格式（按口径算好的一个数）只能当成「无法拆分的总量」夹着，
+// 集中在 both 口径下继续用；一旦切到单口径就从当前重开。
 func (n *NicMeter) Restore() {
 	b, err := os.ReadFile(n.state)
 	if err != nil {
 		return
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	v, err := strconv.ParseUint(strings.TrimSpace(lines[0]), 10, 64)
-	if err != nil {
-		return
-	}
-	// 老格式只有一行数字，没有口径记录：留空表示「未知」，
-	// 下一次 SetIface 只补口径，不清 acc。
-	mode := ""
-	if len(lines) > 1 {
-		mode = strings.TrimSpace(lines[1])
-	}
-	// `cycleStart` 是本周期起点，跟着 acc 一起存。
-	// 面板删掉节点记录再加回来时，靠它把用量接上，而不是从 0 重新算。
-	// 老格式没有这一行，读出来是 0，面板会当成「没记过」重新对齐。
-	cycleStart := int64(0)
-	if len(lines) > 2 {
-		if v, err := strconv.ParseInt(strings.TrimSpace(lines[2]), 10, 64); err == nil {
-			cycleStart = v
+	get := func(i int) (uint64, bool) {
+		if i >= len(lines) {
+			return 0, false
 		}
+		v, err := strconv.ParseUint(strings.TrimSpace(lines[i]), 10, 64)
+		return v, err == nil
 	}
-	n.mu.Lock()
-	n.acc, n.base = v, 0
-	n.mode = mode
-	n.cycleStart = cycleStart
-	n.ready = false
-	n.mu.Unlock()
-}
 
-// CycleStart 本周期起点。0 表示这台还没被面板对齐过。
-func (n *NicMeter) CycleStart() int64 {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.cycleStart
-}
+	n.ready = false
 
-// SetCycleStart 面板下发了新的周期起点（首次对齐、周期重置、改口径）。
-func (n *NicMeter) SetCycleStart(v int64) {
-	if v < 0 {
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "v3" {
+		if v, ok := get(1); ok {
+			n.accRx = v
+		}
+		if v, ok := get(2); ok {
+			n.accTx = v
+		}
+		if v, ok := get(3); ok {
+			n.startRx = v
+		}
+		if v, ok := get(4); ok {
+			n.startTx = v
+		}
+		if len(lines) > 5 {
+			n.mode = strings.TrimSpace(lines[5])
+		}
 		return
 	}
-	n.mu.Lock()
-	changed := n.cycleStart != v
-	n.cycleStart = v
-	n.mu.Unlock()
-	if changed {
-		_ = n.Persist()
+
+	total, ok := get(0)
+	if !ok {
+		return
+	}
+	n.mode = ""
+	if len(lines) > 1 {
+		n.mode = strings.TrimSpace(lines[1])
+	}
+	n.legacyTotal = total
+	n.legacy = true
+	if v, ok := get(2); ok {
+		n.legacyStart = v
 	}
 }
 
-// Persist 把累计值、计费口径、周期起点一起落盘。
-// 格式：第一行字节数，第二行口径（tx/rx/both），第三行本周期起点。
+// migrateLegacyLocked 把老格式的模糊总量按当前口径分配到两路。
+// 之所以拖到第一次采样才做：那时面板下发的口径已经到位，
+// 知道该把这个数归到哪一路。双向口径分不出来，两路各一半。
+func (n *NicMeter) migrateLegacyLocked() {
+	if !n.legacy {
+		return
+	}
+	switch n.mode {
+	case "tx":
+		n.accTx, n.startTx = n.legacyTotal, n.legacyStart
+	case "rx":
+		n.accRx, n.startRx = n.legacyTotal, n.legacyStart
+	default:
+		n.accRx, n.accTx = n.legacyTotal/2, n.legacyTotal/2
+		n.startRx, n.startTx = n.legacyStart/2, n.legacyStart/2
+	}
+	n.legacy = false
+}
+
+// Persist 落盘。格式：v3 / accRx / accTx / startRx / startTx / mode。
+// 两路分开存的意义：换口径时不用清零，用哪一路取哪一路。
 func (n *NicMeter) Persist() error {
 	n.mu.Lock()
-	v := n.acc
-	mode := n.mode
-	cycle := n.cycleStart
 	path := n.state
+	mode := n.mode
+	legacy, ltotal, lstart := n.legacy, n.legacyTotal, n.legacyStart
+	body := strings.Join([]string{
+		"v3",
+		strconv.FormatUint(n.accRx, 10),
+		strconv.FormatUint(n.accTx, 10),
+		strconv.FormatUint(n.startRx, 10),
+		strconv.FormatUint(n.startTx, 10),
+		mode,
+	}, "\n")
 	n.mu.Unlock()
-	_ = os.MkdirAll(dirOf(path), 0o755)
-	body := strconv.FormatUint(v, 10)
-	if mode != "" {
-		body += "\n" + mode
-	} else {
-		body += "\n"
+
+	if legacy {
+		// 还没采样过：保持老格式，不把历史弄丢
+		body = strconv.FormatUint(ltotal, 10) + "\n" + mode + "\n" + strconv.FormatUint(lstart, 10)
 	}
-	body += "\n" + strconv.FormatInt(cycle, 10)
+
+	_ = os.MkdirAll(dirOf(path), 0o755)
 	return os.WriteFile(path, []byte(body), 0o600)
 }
 

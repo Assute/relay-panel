@@ -940,11 +940,16 @@ func (s *Store) ResetNodeKey(id int64) *Node {
 // Beat 一次心跳带回来的观测值。
 // 用结构体而不是一长串位置参数：字段只会越加越多，按位置传迟早接错。
 type Beat struct {
-	NodeID   int64
-	NicAcc   int64
-	// CycleStart 节电自己记着的「本周期起点」。
+	NodeID int64
+	NicAcc int64
+	// CycleStart 节点自己记着的「本周期起点」。
 	// 面板删掉节点记录再加回来时，靠它把用量接上，而不是从 0 重新算。
 	CycleStart int64
+	// Used 节点自己算好的本周期用量。有它就直接存，
+	// 面板不再拿两个原始值去减——账本只留一份，在节点上。
+	Used  *int64
+	NicRx int64
+	NicTx int64
 	RelayAcc int64
 	Version  int64
 	Agent    string
@@ -955,7 +960,7 @@ type Beat struct {
 	DiskPct  int
 }
 
-func (s *Store) AcceptBeat(b Beat) (wantVersion int64, setCycle *int64) {
+func (s *Store) AcceptBeat(b Beat) (wantVersion int64, resetCycle bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.db.Nodes {
@@ -964,6 +969,35 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, setCycle *int64) {
 			continue
 		}
 		nicAcc := b.NicAcc
+
+		// 节点自己算好了：直接存，不再走下面那套起点推导。
+		// 好处是账本只有一份（在节点上），面板删节点、换口径都不会丢量。
+		if b.Used != nil {
+			n.UsedBytes = *b.Used
+			if b.NicRx > 0 || b.NicTx > 0 {
+				n.NicReported = b.NicRx + b.NicTx
+				n.CycleStartNic = n.NicReported - n.UsedBytes
+				if n.CycleStartNic < 0 {
+					n.CycleStartNic = 0
+				}
+			}
+			n.AccountMigrated = true
+			n.NeedAlign = false
+			n.CycleStartPending = false
+			n.LastSeen = time.Now().Unix()
+			if n.FirstSeen == 0 {
+				n.FirstSeen = n.LastSeen
+			}
+			if b.Agent != "" {
+				n.AgentStamp = b.Agent
+			}
+			switch n.Status {
+			case StatusPending, StatusDead:
+				n.Status = StatusStandby
+			}
+			_ = s.save()
+			return n.ConfigVersion, false
+		}
 
 		// 账本初始化。
 		// 旧版本用增量累加、库里已经有数的节点：用「已上报 - 已用」反推周期起点，
@@ -996,20 +1030,20 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, setCycle *int64) {
 		switch {
 		case n.CycleStartPending:
 			// 面板刚要求重置：用面板给的值，并让节点抄走
-			setCycle = i64ptr(n.CycleStartNic)
+			resetCycle = true
 			n.CycleStartPending = false
 		case n.NeedAlign:
 			// 面板主动要求重来（周期重置、改口径、计数器归零）
 			n.CycleStartNic = nicAcc
 			n.NeedAlign = false
-			setCycle = i64ptr(nicAcc)
+			resetCycle = true
 		case b.CycleStart > 0 && b.CycleStart <= nicAcc:
 			// 节点自己记着的起点最可信：删了记录重加、
 			// 换了面板、改了库，都靠它把用量接回去。
 			n.CycleStartNic = b.CycleStart
 		case n.CycleStartNic > 0 && n.CycleStartNic <= nicAcc:
 			// 节点头脑空着（老版本没这个字段），把我们记的告诉它
-			setCycle = i64ptr(n.CycleStartNic)
+			resetCycle = true
 		}
 
 		// 节点计数器归零（重装 / 删了 state 文件 / 换了计数器）：
@@ -1018,7 +1052,7 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, setCycle *int64) {
 		// 旧起点比现在的累计还大，说明不是同一个计数器，只能从现在的值重开。
 		if nicAcc < n.CycleStartNic {
 			n.CycleStartNic = 0
-			setCycle = i64ptr(0)
+			resetCycle = true
 		}
 
 		n.NicReported = nicAcc
@@ -1045,9 +1079,9 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, setCycle *int64) {
 			n.Status = StatusStandby
 		}
 		_ = s.save()
-		return n.ConfigVersion, setCycle
+		return n.ConfigVersion, resetCycle
 	}
-	return 0, nil
+	return 0, false
 }
 
 // ResetNodeAccounting 把节点这侧的账归零。

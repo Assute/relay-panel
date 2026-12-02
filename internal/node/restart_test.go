@@ -62,18 +62,23 @@ func TestRestartKeepsAccWithLegacyStateFile(t *testing.T) {
 	}
 }
 
-// 真的改口径（运行中从 tx 换成 both）：必须清零，否则用量会翻倍
-func TestModeChangeStillResets(t *testing.T) {
-	m, _ := newMeterWithState(t, "5368709120\ntx\n")
+// 运行中换口径：不归零，两路原始量各自都在
+func TestModeChangeKeepsAcc(t *testing.T) {
+	// v3 格式顺序：v3 / accRx / accTx / startRx / startTx / mode
+	m, _ := newMeterWithState(t, "v3\n0\n5368709120\n0\n0\ntx\n")
 	m.Restore()
-	m.SetIface("ens5", "tx")
 	if got := m.Acc(); got != 5368709120 {
-		t.Fatalf("前置：acc 应保留")
+		t.Fatalf("前置：acc 应保留，实际 %d", got)
 	}
 
-	m.SetIface("ens5", "both") // 用户真的改了口径
+	// 换口径不归零——两路原始量都存着
+	m.SetIface("ens5", "both")
+	if got := m.Acc(); got != 5368709120 {
+		t.Fatalf("tx 切 both 不该归零，实际 %d", got)
+	}
+	m.SetIface("ens5", "rx")
 	if got := m.Acc(); got != 0 {
-		t.Fatalf("改口径必须清零，实际 acc=%d", got)
+		t.Fatalf("rx 这路本来就是 0，实际 %d", got)
 	}
 }
 
@@ -83,7 +88,7 @@ func TestPersistWritesMode(t *testing.T) {
 	m.SetIface("ens5", "rx")
 
 	m.mu.Lock()
-	m.acc = 123456789
+	m.accRx = 123456789
 	m.mu.Unlock()
 
 	if err := m.Persist(); err != nil {
