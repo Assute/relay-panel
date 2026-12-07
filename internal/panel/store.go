@@ -997,17 +997,42 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, resetCycle bool) {
 		// 节点自己算好了：直接存，不再走下面那套起点推导。
 		// 好处是账本只有一份（在节点上），面板删节点、换口径都不会丢量。
 		if b.Used != nil {
-			n.UsedBytes = *b.Used
+			// 面板点过清零、或月度到点：账本在节点上，面板只能发信号，
+			// 让节点把自己的周期起点推到当前（节点端 meter.ResetCycle）。
+			//
+			// 这一跳不能采信它报上来的 used——那是清零之前的旧数，
+			// 存进去就是「清完两秒又变回去」。原来这里直接 return false，
+			// 信号在「节点自己记账」这条路上根本没发出去。
+			//
+			// 信号一直发，直到看见节点的新起点：它重置后的 cycle_start
+			// 等于那一刻的累计值，只会大于面板记着的旧起点。这样某个
+			// 响应丢了下一跳还能补发，不会一次没送到就永远清不掉。
+			resetCycle := false
+			if n.CycleStartPending {
+				if b.CycleStart >= n.CycleStartNic {
+					// 节点已经把起点推到现在了：这一跳起它的 used 就是新周期的数
+					n.CycleStartPending = false
+					n.UsedBytes = *b.Used
+				} else {
+					// 还没采纳：继续发信号，这一跳不采信它的旧账
+					resetCycle = true
+					n.UsedBytes = 0
+				}
+			} else {
+				n.UsedBytes = *b.Used
+			}
 			if b.NicRx > 0 || b.NicTx > 0 {
 				n.NicReported = b.NicRx + b.NicTx
-				n.CycleStartNic = n.NicReported - n.UsedBytes
-				if n.CycleStartNic < 0 {
-					n.CycleStartNic = 0
+				// 清零期间不动 CycleStartNic：它是判断「节点采纳了没有」的锚点
+				if !resetCycle {
+					n.CycleStartNic = n.NicReported - n.UsedBytes
+					if n.CycleStartNic < 0 {
+						n.CycleStartNic = 0
+					}
 				}
 			}
 			n.AccountMigrated = true
 			n.NeedAlign = false
-			n.CycleStartPending = false
 			n.LastSeen = time.Now().Unix()
 			if n.FirstSeen == 0 {
 				n.FirstSeen = n.LastSeen
@@ -1020,7 +1045,7 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, resetCycle bool) {
 				n.Status = StatusStandby
 			}
 			_ = s.save()
-			return n.ConfigVersion, false
+			return n.ConfigVersion, resetCycle
 		}
 
 		// 账本初始化。

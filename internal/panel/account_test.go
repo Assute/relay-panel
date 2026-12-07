@@ -270,3 +270,71 @@ func TestNodeReportedUsageWins(t *testing.T) {
 		t.Fatalf("重新添加后应接上 %d，实际 %d", used2, got.UsedBytes)
 	}
 }
+
+// 清零要真的传到节点上。
+//
+// 账本挪到节点之后（节点自己报 used_bytes），面板只是存数的那一头：
+// 人工清零只改面板的值，节点下一跳又把自己那一份旧账报回来，
+// 界面上就成了「清完两秒又变回去」。信号必须走 reset_cycle 发下去。
+func TestResetCycleReachesNodeReportedPath(t *testing.T) {
+	s, id := newTestStore(t)
+	const G = int64(1024 * 1024 * 1024)
+
+	used := 190 * G
+	if _, reset := s.AcceptBeat(Beat{
+		NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G, Version: 1,
+	}); reset {
+		t.Fatal("普通心跳不该要求重置")
+	}
+	if got := s.Node(id).UsedBytes; got != used {
+		t.Fatalf("用量应存节点报的 190G，实际 %d", got/G)
+	}
+
+	// 人工清零
+	s.ResetNodeCycle(id)
+	if got := s.Node(id).UsedBytes; got != 0 {
+		t.Fatalf("清零后面板应显示 0，实际 %d", got/G)
+	}
+
+	// 下一跳：节点还没收到信号，仍报 190G
+	_, reset := s.AcceptBeat(Beat{
+		NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G,
+		CycleStart: 0, Version: 1,
+	})
+	if !reset {
+		t.Fatal("清零后必须把 reset_cycle 发下去")
+	}
+	if got := s.Node(id).UsedBytes; got != 0 {
+		t.Fatalf("这一跳不该采信节点的旧账，实际 %d", got/G)
+	}
+
+	// 响应丢了：下一跳还要继续发
+	if _, reset := s.AcceptBeat(Beat{
+		NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G,
+		CycleStart: 0, Version: 1,
+	}); !reset {
+		t.Fatal("节点还没采纳，信号要一直发")
+	}
+
+	// 节点采纳：起点推到当前，报 used=0
+	zero := int64(0)
+	if _, reset := s.AcceptBeat(Beat{
+		NodeID: id, NicAcc: 190 * G, Used: &zero, NicRx: 90 * G, NicTx: 100 * G,
+		CycleStart: 190 * G, Version: 1,
+	}); reset {
+		t.Fatal("采纳之后不该再要求重置")
+	}
+	if got := s.Node(id).UsedBytes; got != 0 {
+		t.Fatalf("采纳后用量应为 0，实际 %d", got/G)
+	}
+
+	// 之后正常累加
+	next := int64(3 * G)
+	s.AcceptBeat(Beat{
+		NodeID: id, NicAcc: 193 * G, Used: &next, NicRx: 90 * G, NicTx: 103 * G,
+		CycleStart: 190 * G, Version: 1,
+	})
+	if got := s.Node(id).UsedBytes; got != next {
+		t.Fatalf("清零后应能正常累加，实际 %d", got/G)
+	}
+}
