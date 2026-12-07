@@ -847,11 +847,6 @@ func (a *API) saveSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// pickCred 找这台机器该用哪份 SSH 凭据（实现见 pickCredFrom）。
-func (a *API) pickCred(n *Node) *Cred {
-	return pickCredFrom(a.store, n)
-}
-
 // updateNodes 一键更新节点：把面板里嵌的 node 推过去重启，
 // 不动配置、不动凭证、不动累计用量。
 //
@@ -904,20 +899,13 @@ func (a *API) updateNodes(w http.ResponseWriter, r *http.Request) {
 				results[i] = res
 				return
 			}
-			cred := a.pickCred(n)
-			if cred == nil || cred.Password == "" {
-				res.Error = "没有这台的 SSH 密码：之前用「添加服务器」装过才会记住"
+			target, ok := sshTargetFor(a.store, n.IP)
+			if !ok {
+				res.Error = "面板里还没记住 SSH 密码：用「添加服务器」填一次，之后所有服务器共用"
 				results[i] = res
 				return
 			}
-			port := cred.Port
-			if port <= 0 {
-				port = 22
-			}
-			out, fp, err := runNodeUpdate(sshTarget{
-				Host: n.IP, Port: port, User: cred.User,
-				Pass: cred.Password, HostKey: cred.HostKey,
-			}, 60*time.Second)
+			out, fp, err := runNodeUpdate(target, 60*time.Second)
 			res.Output = out
 			if err != nil {
 				res.Error = err.Error()
@@ -925,21 +913,8 @@ func (a *API) updateNodes(w http.ResponseWriter, r *http.Request) {
 			} else {
 				res.OK = true
 				log.Printf("节点更新完成 node %d (%s)", n.ID, n.Name)
-				// 老节点没记凭据主键（靠 IP 或通用密码碰对的），
-				// 顺手钉上，下次换了 IP 也不用再碰运气。
-				if n.CredID == 0 && cred.ID > 0 {
-					nn := *n
-					nn.CredID = cred.ID
-					if err := a.store.UpdateNode(nn); err != nil {
-						log.Printf("记住凭据主键失败: %v", err)
-					}
-				}
 				// 指纹可能变了（重装过），顺手更新
-				if fp != "" && fp != cred.HostKey {
-					c := *cred
-					c.HostKey = fp
-					_, _ = a.store.SaveCred(c)
-				}
+				a.store.SetHostKey(n.IP, fp)
 			}
 			results[i] = res
 		}(i, id)
@@ -1090,15 +1065,14 @@ func (a *API) testGroupDNS(w http.ResponseWriter, r *http.Request) {
 
 // ---------- 远程安装 ----------
 
-// listServers 列出记住的服务器。密码永远不出服务端，只告诉前端「记住了一个」。
+// listServers 返回面板记住的那一份 SSH 密码的信息。
+//
+// 只有一份，不分服务器：密码永远不出服务端，只告诉前端「记住了一个」。
 func (a *API) listServers(w http.ResponseWriter, r *http.Request) {
-	cs := a.store.Creds()
-	out := make([]map[string]any, 0, len(cs))
-	for _, c := range cs {
+	out := make([]map[string]any, 0, 1)
+	if c := a.store.LastCred(); c != nil {
 		out = append(out, map[string]any{
 			"id":           c.ID,
-			"name":         c.Name,
-			"ip":           c.IP,
 			"port":         c.Port,
 			"user":         c.User,
 			"used_at":      c.UsedAt,
@@ -1108,8 +1082,9 @@ func (a *API) listServers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// deleteServer 忘掉记住的密码。只有一份，id 参数忽略。
 func (a *API) deleteServer(w http.ResponseWriter, r *http.Request) {
-	if err := a.store.DeleteCred(pathID(r, "id")); err != nil {
+	if err := a.store.ForgetCred(); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1156,18 +1131,12 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 		in.User = "root"
 	}
 
-	// 密码：先看这台机器记过的，没有再复用最近一次用过的那个。
-	// 自用的机器通常同一个 root 密码，填一次就该处处能用。
-	old := a.store.CredByIP(in.IP)
+	// 密码：留空就用面板记住的那一份。只有一份，跟服务器 IP 无关。
 	if in.Password == "" {
-		switch {
-		case old != nil && old.Password != "":
-			in.Password = old.Password
-		case a.store.LastCred() != nil:
-			last := a.store.LastCred()
-			in.Password = last.Password
-			log.Printf("远程安装: 复用记住的 SSH 密码（上次用在 %s）", last.IP)
-		default:
+		if c := a.store.LastCred(); c != nil && c.Password != "" {
+			in.Password = c.Password
+			log.Printf("远程安装: 复用记住的 SSH 密码（%s@%d）", c.User, c.Port)
+		} else {
 			writeJSON(w, 400, map[string]string{"error": "第一次用要填一次 SSH 密码，之后所有服务器共用它"})
 			return
 		}
@@ -1243,32 +1212,27 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 		n = &created
 	}
 
-	hostKey := ""
-	if old != nil {
-		hostKey = old.HostKey
-	}
 	log.Printf("远程安装: %s@%s:%d -> 节点 %d (%s)", in.User, in.IP, in.SSHPort, n.ID, name)
 
 	out, fp, instErr := runInstallScript(
-		sshTarget{Host: in.IP, Port: in.SSHPort, User: in.User, Pass: in.Password, HostKey: hostKey},
+		sshTarget{
+			Host: in.IP, Port: in.SSHPort, User: in.User,
+			Pass: in.Password, HostKey: a.store.HostKeyFor(in.IP),
+		},
 		installTmpl(base),
 		fmt.Sprintf("--panel=%s --token=%s", base, n.Token),
 		90*time.Second,
 	)
 
-	// 不管成没成都记住：成功了下次不用再填，失败了用户改完能直接重试
-	if saved, err := a.store.SaveCred(Cred{
-		Name: name, IP: in.IP, Port: in.SSHPort,
-		User: in.User, Password: in.Password, HostKey: fp,
+	// 不管成没成都记住：这份密码从此刻起就是面板唯一的那一份，
+	// 下次任何服务器都可以留空。失败了用户改完也能直接重试。
+	if _, err := a.store.SaveCred(Cred{
+		Port: in.SSHPort, User: in.User, Password: in.Password,
 	}); err != nil {
-		log.Printf("保存凭据失败: %v", err)
-	} else if saved.ID > 0 && n.CredID != saved.ID {
-		// 把凭据主键钉在节点上：以后这台机器换了 IP，
-		// 点更新也能找回自己的密码，不会说「没用添加服务器装过」。
-		n.CredID = saved.ID
-		if err := a.store.UpdateNode(*n); err != nil {
-			log.Printf("记住凭据主键失败: %v", err)
-		}
+		log.Printf("保存密码失败: %v", err)
+	}
+	if instErr == nil {
+		a.store.SetHostKey(in.IP, fp)
 	}
 
 	a.kick()

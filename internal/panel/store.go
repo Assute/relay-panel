@@ -147,9 +147,6 @@ type Node struct {
 	RuleStats []RuleStat `json:"-"`
 	LastProbe int64 `json:"last_probe"`
 
-	// CredID 这台机器的 SSH 凭据主键。
-	// 不能只靠 IP 查：换了 IP 就找不到密码了。
-	CredID      int64  `json:"cred_id,omitempty"`
 	Token       string `json:"token"`        // 一次性，注册后作废
 	SessionKey  string `json:"session_key"`  // 注册后换发的长期凭证
 	Fingerprint string `json:"fingerprint"`
@@ -210,8 +207,12 @@ type Ball struct {
 	Rules  []Rule  `json:"rules"`
 	Events []Event `json:"events"`
 	Alerts []Alert `json:"alerts"`
-	Creds  []Cred  `json:"creds"`
-	Seq    int64   `json:"seq"`
+	// Creds 面板只留一份 SSH 密码（最后填的那个），全服务器共用。
+	Creds []Cred `json:"creds"`
+	// HostKeys 每台服务器的主机指纹，按 IP 记。
+	// 和密码无关：密码是全局一份，指纹是每台机器自己的身份。
+	HostKeys map[string]string `json:"host_keys"`
+	Seq      int64             `json:"seq"`
 }
 
 // Cred 一台可以被面板远程安装的服务器凭据。
@@ -221,15 +222,10 @@ type Ball struct {
 // 所以不做假安全：写清楚，靠文件权限和机器权限兜。
 type Cred struct {
 	ID       int64  `json:"id"`
-	Name     string `json:"name"`
-	IP       string `json:"ip"`
 	Port     int    `json:"port"`
 	User     string `json:"user"`
 	Password string `json:"password"`
-	// HostKey 首次连接时记下的主机指纹。之后指纹变了就拒绝连接，
-	// 防止中途被换成另一台机器把密码骗走。
-	HostKey string `json:"host_key"`
-	UsedAt  int64  `json:"used_at"`
+	UsedAt   int64  `json:"used_at"`
 }
 
 type Store struct {
@@ -261,8 +257,77 @@ func OpenStore(path string) (*Store, error) {
 		if err := json.Unmarshal(b, &s.db); err != nil {
 			return nil, err
 		}
+		if s.migrateCreds(b) {
+			// 迁移完立刻落盘：不留旧结构在文件里，也免得每次启动重算一遍
+			s.mu.Lock()
+			err := s.save()
+			s.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	return s, nil
+}
+
+// migrateCreds 把「按 IP 存一堆凭据」的旧数据收成一份密码 + 一张指纹表。
+//
+// 旧结构是每台服务器一条记录，各带自己的密码和指纹。现在只有一份密码
+// （最后填的那个），但指纹还是要按机器分开存——它防的是「连到的不是原来那台」，
+// 和密码共用会串台。
+//
+// 指纹读的是原始 JSON：Cred 结构体里已经没有 ip/host_key 了，
+// 直接反序列化到新结构会把它们丢掉，必须在同一个字节流上再解析一次。
+func (s *Store) migrateCreds(raw []byte) bool {
+	var old struct {
+		Creds []struct {
+			ID       int64  `json:"id"`
+			IP       string `json:"ip"`
+			Port     int    `json:"port"`
+			User     string `json:"user"`
+			Password string `json:"password"`
+			HostKey  string `json:"host_key"`
+			UsedAt   int64  `json:"used_at"`
+		} `json:"creds"`
+	}
+	if json.Unmarshal(raw, &old) != nil || len(old.Creds) == 0 {
+		return false
+	}
+	if s.db.HostKeys == nil {
+		s.db.HostKeys = map[string]string{}
+	}
+	var last *struct {
+		ID       int64  `json:"id"`
+		IP       string `json:"ip"`
+		Port     int    `json:"port"`
+		User     string `json:"user"`
+		Password string `json:"password"`
+		HostKey  string `json:"host_key"`
+		UsedAt   int64  `json:"used_at"`
+	}
+	for i := range old.Creds {
+		c := &old.Creds[i]
+		if c.IP != "" && c.HostKey != "" {
+			if _, seen := s.db.HostKeys[c.IP]; !seen {
+				s.db.HostKeys[c.IP] = c.HostKey
+			}
+		}
+		if c.Password == "" {
+			continue
+		}
+		if last == nil || c.UsedAt >= last.UsedAt {
+			last = c
+		}
+	}
+	if last == nil {
+		s.db.Creds = nil
+		return true
+	}
+	s.db.Creds = []Cred{{
+		ID: last.ID, Port: last.Port, User: last.User,
+		Password: last.Password, UsedAt: last.UsedAt,
+	}}
+	return true
 }
 
 // save 调用方必须已持锁
@@ -535,7 +600,6 @@ func (s *Store) UpdateNode(n Node) error {
 		if s.db.Nodes[i].ID == n.ID {
 			// 不允许通过这个口改身份字段
 			// 编辑对话框里没有这个字段，不保留就丢了
-			n.CredID = s.db.Nodes[i].CredID
 			n.Token = s.db.Nodes[i].Token
 			n.SessionKey = s.db.Nodes[i].SessionKey
 			n.Fingerprint = s.db.Nodes[i].Fingerprint
@@ -668,7 +732,7 @@ func (s *Store) DeleteRule(id int64) error {
 
 // ---------- 远程安装用的服务器凭据 ----------
 
-// Creds 返回全部凭据（含密码，仅供服务端内部使用）
+// Creds 返回记住的凭据（含密码，仅供服务端内部使用）。最多一条。
 func (s *Store) Creds() []Cred {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -677,86 +741,72 @@ func (s *Store) Creds() []Cred {
 	return out
 }
 
-// CredByIP 按 IP 找已记住的凭据，用来实现「密码填一次就够了」
-func (s *Store) CredByIP(ip string) *Cred {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for i := range s.db.Creds {
-		if s.db.Creds[i].IP == ip {
-			c := s.db.Creds[i]
-			return &c
-		}
-	}
-	return nil
-}
-
-// CredByID 按主键取凭据。节点换了 IP 也能找回自己的密码，靠的就是它。
-func (s *Store) CredByID(id int64) *Cred {
-	if id <= 0 {
-		return nil
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for i := range s.db.Creds {
-		if s.db.Creds[i].ID == id {
-			c := s.db.Creds[i]
-			return &c
-		}
-	}
-	return nil
-}
-
-// LastCred 返回最近用过的一条带密码的凭据。
-// 用途是「所有服务器同一个 SSH 密码」：新机器留空就直接复用这一条。
+// LastCred 最近一次填进来的那份 SSH 密码。
+//
+// 面板只留这一份，所有服务器共用——自用机器基本是同一个 root 密码，
+// 按 IP 记一堆反而是负担：换了 IP 就找不到，重装一次又存一条。
+// 要换密码就在「添加服务器」里重新填一次，那份就是新的全部。
 func (s *Store) LastCred() *Cred {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var best *Cred
-	for i := range s.db.Creds {
-		if s.db.Creds[i].Password == "" {
-			continue
-		}
-		if best == nil || s.db.Creds[i].UsedAt > best.UsedAt {
-			c := s.db.Creds[i]
-			best = &c
-		}
+	if len(s.db.Creds) == 0 || s.db.Creds[0].Password == "" {
+		return nil
 	}
-	return best
+	c := s.db.Creds[0]
+	return &c
 }
 
-// SaveCred 按 IP 覆盖写入，没有就新增
+// SaveCred 覆盖保存那份唯一的密码。
+//
+// 不看 IP、不追加：谁最后填的就是谁。主键保持不变，所以外部
+// 引用它的地方（日志、界面）不会因为换密码而失效。
 func (s *Store) SaveCred(c Cred) (Cred, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c.UsedAt = time.Now().Unix()
-	for i := range s.db.Creds {
-		if s.db.Creds[i].IP == c.IP {
-			c.ID = s.db.Creds[i].ID
-			// 指纹沿用旧的，除非这次拿到了新的
-			if c.HostKey == "" {
-				c.HostKey = s.db.Creds[i].HostKey
-			}
-			s.db.Creds[i] = c
-			return c, s.save()
-		}
+	if len(s.db.Creds) > 0 {
+		c.ID = s.db.Creds[0].ID
 	}
-	c.ID = s.nextID()
-	s.db.Creds = append(s.db.Creds, c)
+	if c.ID == 0 {
+		c.ID = s.nextID()
+	}
+	s.db.Creds = []Cred{c}
 	return c, s.save()
 }
 
-// DeleteCred 忘记某台服务器的密码
-func (s *Store) DeleteCred(id int64) error {
+// ForgetCred 忘掉记住的密码。
+func (s *Store) ForgetCred() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := s.db.Creds[:0]
-	for _, c := range s.db.Creds {
-		if c.ID != id {
-			out = append(out, c)
-		}
+	if len(s.db.Creds) == 0 {
+		return nil
 	}
-	s.db.Creds = out
+	s.db.Creds = nil
 	return s.save()
+}
+
+// HostKeyFor 取某台服务器记下的主机指纹，没有就返回空（首次连接）。
+func (s *Store) HostKeyFor(ip string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.db.HostKeys[ip]
+}
+
+// SetHostKey 记下某台服务器的主机指纹。变了说明机器被换过，下次连接直接拒绝。
+func (s *Store) SetHostKey(ip, fp string) {
+	if ip == "" || fp == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db.HostKeys == nil {
+		s.db.HostKeys = map[string]string{}
+	}
+	if s.db.HostKeys[ip] == fp {
+		return
+	}
+	s.db.HostKeys[ip] = fp
+	_ = s.save()
 }
 
 // ---------- Agent 侧 ----------

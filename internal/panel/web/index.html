@@ -1578,7 +1578,8 @@ async function dlgServer(){
     <input id="s_user" type="text" value="root">
     <label>SSH 密码</label>
     <input id="s_pass" type="password" placeholder="填一次，之后所有服务器共用">
-    <div class="hint">填一次就记住，之后每台服务器密码栏留空即可（同一套 root 密码的话）。<br>
+    <div class="hint">面板只留<b>最后填的这一个</b>密码，所有服务器共用，跟 IP 无关。<br>
+      以后哪台机器密码栏留空就行；要换密码就在这个框里重新填一次。<br>
       密码只写进面板的 data.json（权限 0600），不会回传给浏览器。<br>
       目标机必须能访问面板的 Public URL。</div>
     <label>名称（可选）</label>
@@ -1601,24 +1602,19 @@ async function dlgServer(){
   `);
 }
 
+// 面板只留一份密码，和服务器 IP 无关，所以这里不再按 IP 找
 function checkServerCred(){
-  const ip = ($('#s_ip')?.value||'').trim();
   const box = $('#s_cred');
   if(!box) return;
-  const c = (S.creds||[]).find(x=>x.ip===ip);
-  if(c){
-    if(c.port && $('#s_port')) $('#s_port').value = c.port;
-    if(c.user && $('#s_user')) $('#s_user').value = c.user;
-    box.innerHTML = c.has_password
-      ? `<span style="color:var(--ok)">这台记住了密码（${esc(c.user)}@${esc(c.ip)}:${c.port}），密码栏留空即可</span>`
-      : '';
+  const c = (S.creds||[]).find(x=>x.has_password);
+  if(!c){
+    box.innerHTML = '<span class="dim">还没记住密码，第一次要填一次</span>';
     return;
   }
-  // 没见过这台：只要记住过任意一台的密码，就按「通用密码」复用
-  const any = (S.creds||[]).find(x=>x.has_password);
-  box.innerHTML = any
-    ? `<span style="color:var(--ok)">会用记住的通用密码（上次用在 ${esc(any.user)}@${esc(any.ip)}），密码留空即可</span>`
-    : '';
+  if(c.port && $('#s_port')) $('#s_port').value = c.port;
+  if(c.user && $('#s_user')) $('#s_user').value = c.user;
+  box.innerHTML = `<span style="color:var(--ok)">面板记住了 SSH 密码（${esc(c.user)}@${c.port}），`+
+    `密码栏留空就用它</span>`;
 }
 
 async function doInstall(){
@@ -1634,13 +1630,9 @@ async function doInstall(){
     iface: ($('#s_iface').value||'eth0').trim(),
   };
   if(!body.ip){ alert('服务器 IP 必填'); return; }
-  if(!body.password){
-    const c = (S.creds||[]).find(x=>x.ip===body.ip);
-    const any = (S.creds||[]).find(x=>x.has_password);
-    if(!(c && c.has_password) && !any){
-      alert('第一次用要填一次 SSH 密码，之后所有服务器共用它');
-      return;
-    }
+  if(!body.password && !(S.creds||[]).some(x=>x.has_password)){
+    alert('第一次用要填一次 SSH 密码，之后所有服务器共用它');
+    return;
   }
   const btn = document.querySelector('dialog .primary');
   const cancelBtn = document.querySelector('dialog .dlg-ft button');
