@@ -287,3 +287,78 @@ func TestCycleResetClearsPoweroff(t *testing.T) {
 		t.Fatalf("清零后应回到待命，实际 %s", got.Status)
 	}
 }
+
+// 心跳超时的非当前节点要标失联；当前节点不归它管
+func TestSweepStale(t *testing.T) {
+	st, err := OpenStore(filepath.Join(t.TempDir(), "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _ := st.CreateGroup(Group{Name: "g1", DNSName: "t.example.com", DNSTTL: 60})
+	now := time.Now().Unix()
+	old := now - heartbeatTimeout - 10 // 心跳已经超时
+
+	cur, _ := st.CreateNode(Node{GroupID: g.ID, Name: "cur", Token: "t1", IP: "10.0.0.1", SortOrder: 1,
+		QuotaBytes: 180 * 1024 * 1024 * 1024, LastSeen: old, Status: StatusOnline})
+	gone, _ := st.CreateNode(Node{GroupID: g.ID, Name: "gone", Token: "t2", IP: "10.0.0.2", SortOrder: 2,
+		QuotaBytes: 180 * 1024 * 1024 * 1024, LastSeen: old, Status: StatusStandby})
+	done, _ := st.CreateNode(Node{GroupID: g.ID, Name: "done", Token: "t3", IP: "10.0.0.3", SortOrder: 3,
+		QuotaBytes: 180 * 1024 * 1024 * 1024, LastSeen: old, Status: StatusExhausted})
+	st.SetCurrentNode(g.ID, cur.ID)
+	// CreateNode 一律建成 pending，状态得建完再摆
+	st.SetStatus(cur.ID, StatusOnline)
+	st.SetStatus(gone.ID, StatusStandby)
+	st.SetStatus(done.ID, StatusExhausted)
+
+	sch := NewScheduler(st, &NoopDNS{}, &Config{})
+	sch.sweepStale(&g, st.Exits(g.ID), st.CurrentNode(g.ID))
+
+	if got := st.Node(gone.ID).Status; got != StatusDead {
+		t.Fatalf("超时的待命节点应标失联，实际 %s", got)
+	}
+	if got := st.Node(cur.ID).Status; got != StatusOnline {
+		t.Fatalf("当前节点不该被这里改，实际 %s", got)
+	}
+	if got := st.Node(done.ID).Status; got != StatusExhausted {
+		t.Fatalf("已用尽的不该被扫回别的状态，实际 %s", got)
+	}
+}
+
+// 心跳回来：失联 / 掉线被切走的都自己回待命
+func TestReviveOnBeat(t *testing.T) {
+	const G = int64(1024 * 1024 * 1024)
+
+	for _, c := range []struct {
+		name    string
+		status  string
+		used    int64
+		want    string
+		why     string
+	}{
+		{"失联的活过来", StatusDead, 10 * G, StatusStandby, "断线回来就该能接活"},
+		{"从没连过的接上了", StatusPending, 0, StatusStandby, ""},
+		{"抖了一下被切走、配额还没用完", StatusDraining, 10 * G, StatusStandby, ""},
+		{"按配额正常轮换走的", StatusDraining, 180 * G, StatusDraining, "用量已经到切换线，放回来会来回抖"},
+		{"上游不通等人工", StatusUnreachable, 10 * G, StatusUnreachable, "必须人工确认，心跳不代表上游通了"},
+		{"已关机", StatusPoweredOff, 10 * G, StatusPoweredOff, "机器是关的，等开机"},
+		{"人工停用", StatusDisabled, 10 * G, StatusDisabled, "人停机不该被心跳拉回来"},
+		{"本周期用尽", StatusExhausted, 190 * G, StatusExhausted, "这周期就是不该再干活"},
+	} {
+		st, id := newTestStore(t)
+		n := *st.Node(id)
+		n.QuotaBytes = 180 * G
+		n.Status = c.status
+		n.UsedBytes = c.used
+		if err := st.UpdateNode(n); err != nil {
+			t.Fatal(err)
+		}
+
+		used := c.used
+		st.AcceptBeat(Beat{NodeID: id, NicAcc: 400 * G, Used: &used,
+			NicRx: 200 * G, NicTx: 200 * G, Version: 1})
+
+		if got := st.Node(id).Status; got != c.want {
+			t.Errorf("%s: 状态应为 %s，实际 %s %s", c.name, c.want, got, c.why)
+		}
+	}
+}

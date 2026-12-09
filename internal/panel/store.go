@@ -1112,10 +1112,7 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, resetCycle bool) {
 			if b.Agent != "" {
 				n.AgentStamp = b.Agent
 			}
-			switch n.Status {
-			case StatusPending, StatusDead:
-				n.Status = StatusStandby
-			}
+			reviveStatus(n)
 			_ = s.save()
 			return n.ConfigVersion, resetCycle
 		}
@@ -1196,11 +1193,7 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, resetCycle bool) {
 			n.FirstSeen = now // 面板上「在线 X 天」从这里算
 		}
 		n.LastSeen = now
-		// 心跳到达说明在线，pending/dead 都拉回 standby
-		switch n.Status {
-		case StatusPending, StatusDead:
-			n.Status = StatusStandby
-		}
+		reviveStatus(n)
 		_ = s.save()
 		return n.ConfigVersion, resetCycle
 	}
@@ -1445,6 +1438,28 @@ func (s *Store) ResetNodeCycle(nodeID int64) {
 // CycleReset 月度重置：把周期起点对齐到当前网卡累计值
 func (s *Store) CycleReset(nodeID int64) {
 	s.ResetNodeCycle(nodeID)
+}
+
+// reviveStatus 心跳到达时把「暂时下线」的节点拉回待命。
+//
+//   pending / dead → standby：断线时标了失联，现在它自己活过来了，
+//     不该还挂在「失联」上等人点恢复。
+//   draining → standby：只因为心跳抖了一下被切走的，配额还没用完就该回候选。
+//     用量已经到切换线的不放回来——那是按配额正常轮换走的，
+//     放回来下一轮又被切走，两台机器来回抖。
+//
+// exhausted / disabled / unreachable / poweredoff 一律不动：
+// 那是「这周期不该再干活」或者等人处理（上游不通要人工确认、关机要人开机），
+// 心跳回来不代表可以重新上岗。
+func reviveStatus(n *Node) {
+	switch n.Status {
+	case StatusPending, StatusDead:
+		n.Status = StatusStandby
+	case StatusDraining:
+		if lim := switchLimit(n); lim <= 0 || n.UsedBytes < lim {
+			n.Status = StatusStandby
+		}
+	}
 }
 
 // resetGiveUp 清零信号最多重发多久。过了就认账，把节点报的数当真。

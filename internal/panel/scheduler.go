@@ -222,6 +222,11 @@ func (s *Scheduler) tickGroup(g *Group) {
 
 	cur := s.store.CurrentNode(g.ID)
 
+	// 心跳停了的非当前节点标失联。
+	// 不扫的话，一台下线几小时的机器会一直挂着「待命」，
+	// 看着像随时能接流量，其实既收不到规则也报不上用量。
+	s.sweepStale(g, nodes, cur)
+
 	// 可用节点只剩两台：提前预警，别等到最后一台用完才发现没得切。
 	// 只看本地状态（usable + 心跳），不在这里发 TCP 探测，
 	// 那是 probeRTTs 的活，挂在每次巡检上会把 30 秒周期撑爆。
@@ -280,6 +285,36 @@ func (s *Scheduler) tickGroup(g *Group) {
 		return
 	}
 	s.switchTo(g, cur, nodes, "quota")
+}
+
+// sweepStale 把心跳过期的非当前节点标成 dead。
+//
+// 当前节点不归它管：那条路要连带切走，走 tickGroup 里专门的分支。
+// 判定用 isDead，跟当前节点同一套（有心跳看心跳，配了探活端口再拨一次），
+// 所以 agent 卡死但机器还活着的不会被误判。恢复靠心跳——
+// AcceptBeat 收到 beat 会把 dead 拉回 standby。
+func (s *Scheduler) sweepStale(g *Group, nodes []Node, cur *Node) {
+	var curID int64
+	if cur != nil {
+		curID = cur.ID
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.ID == curID || n.LastSeen == 0 {
+			continue // 当前节点走下面那条分支；从没连过的还在 pending
+		}
+		switch n.Status {
+		case StatusDead, StatusDisabled, StatusExhausted, StatusPoweredOff, StatusUnreachable, StatusDraining:
+			continue // 已经是终态或人工状态，不该被心跳扫来扫去
+		}
+		if !s.isDead(n, g) {
+			continue
+		}
+		log.Printf("group %d: 节点 %d (%s) 心跳已停 %ds，标记失联",
+			g.ID, n.ID, n.Name, time.Now().Unix()-n.LastSeen)
+		s.store.SetStatus(n.ID, StatusDead)
+		n.Status = StatusDead
+	}
 }
 
 // switchDue 用量到切换额度了没有。
