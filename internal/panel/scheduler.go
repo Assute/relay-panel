@@ -215,7 +215,11 @@ func (s *Scheduler) tickGroup(g *Group) {
 			}
 		}
 		if !allNeverConnected {
-			s.store.Alert(g.ID, 0, "error", "所有节点心跳都超时，疑似面板侧网络问题，暂不切换")
+			// 条件会一直成立到面板网络恢复，只报一次，别一轮一条刷屏
+			if !s.store.GroupNoUsable(g.ID) {
+				s.store.AlertFresh(g.ID, 0, "error", "所有节点心跳都超时，疑似面板侧网络问题，暂不切换")
+				s.store.SetGroupNoUsable(g.ID, true)
+			}
 			return
 		}
 	}
@@ -242,6 +246,11 @@ func (s *Scheduler) tickGroup(g *Group) {
 		}
 		avail++
 	}
+	if avail > 0 {
+		// 又能切了：解除「没得可切」，下次真没得切时重新报一次
+		s.store.SetGroupNoUsable(g.ID, false)
+	}
+
 	if avail <= 2 {
 		if !g.LowNodes {
 			s.store.Alert(g.ID, 0, "warn",
@@ -424,7 +433,10 @@ func (s *Scheduler) switchTo(g *Group, from *Node, nodes []Node, reason string) 
 		if pending == len(nodes) {
 			return
 		}
-		s.store.Alert(g.ID, 0, "error", "分组内没有可用节点")
+		if !s.store.GroupNoUsable(g.ID) {
+			s.store.AlertFresh(g.ID, 0, "error", "分组内没有可用节点")
+			s.store.SetGroupNoUsable(g.ID, true)
+		}
 		return
 	}
 
@@ -469,6 +481,7 @@ func (s *Scheduler) switchTo(g *Group, from *Node, nodes []Node, reason string) 
 		}
 		s.store.SetCurrentNode(g.ID, cand.ID)
 		s.store.Audit(g.ID, fromID, cand.ID, reason)
+		s.store.SetGroupNoUsable(g.ID, false) // 又切成了一台，标记解除
 
 		tag := ""
 		if cand.IsBackup {
@@ -491,7 +504,10 @@ func (s *Scheduler) switchTo(g *Group, from *Node, nodes []Node, reason string) 
 		return
 	}
 
-	s.store.Alert(g.ID, 0, "error", "分组内已无可用节点，域名停在原处")
+	if !s.store.GroupNoUsable(g.ID) {
+		s.store.AlertFresh(g.ID, 0, "error", "分组内已无可用节点，域名停在原处")
+		s.store.SetGroupNoUsable(g.ID, true)
+	}
 }
 
 func fromName(n *Node) any {

@@ -63,6 +63,10 @@ type Group struct {
 	// LowNodes 「可用节点只剩两台」的告警已经发过了。
 	// 恢复到三台以上才复位，避免每 30 秒巡检都重复报同一条。
 	LowNodes bool `json:"low_nodes"`
+	// NoUsable 「这个分组现在没得可切」的告警已经发过了。
+	// 这类条件会一直成立到有人加节点或修好机器，只报一次；
+	// 重新切成功一台才算解除。
+	NoUsable bool `json:"no_usable"`
 
 	CreatedAt int64 `json:"created_at"`
 }
@@ -245,6 +249,14 @@ type Store struct {
 	// onAlert 记完告警后回调，用来推企业微信。
 	// 只在锁外调用，回调里可以安全地再查 store。
 	onAlert func(Alert)
+
+	// lastAlert 同一条告警上次落库的时间，用来去重。
+	//
+	// 只放内存：重启之后重新报一遍是合理的（重启本身值得知道）。
+	// 不能用「扫最近 N 条 db.Alerts」那种做法——巡检一轮可能同时产出
+	// 好几条不同的告警，重复的那条早被挤出窗口了，去重形同虚设，
+	// 于是「分组内没有可用节点」这种条件告警会一轮一条地刷屏。
+	lastAlert map[string]int64
 }
 
 // SetAlertHook 设置告警回调。传 nil 表示不推送。
@@ -1345,6 +1357,36 @@ func (s *Store) SetGroupLowNodes(groupID int64, v bool) {
 	}
 }
 
+// GroupNoUsable 「这个分组现在没得可切」的告警是不是已经报过了。
+// 从 store 读而不是用传进来的分组快照：调度器手里的 g 是巡检开始时的副本，
+// 同一轮里先置了标记、后面再判断就会漏。
+func (s *Store) GroupNoUsable(groupID int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range s.db.Groups {
+		if s.db.Groups[i].ID == groupID {
+			return s.db.Groups[i].NoUsable
+		}
+	}
+	return false
+}
+
+// SetGroupNoUsable 记下「没得可切」这个告警发过没有
+func (s *Store) SetGroupNoUsable(groupID int64, v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.db.Groups {
+		if s.db.Groups[i].ID == groupID {
+			if s.db.Groups[i].NoUsable == v {
+				return
+			}
+			s.db.Groups[i].NoUsable = v
+			_ = s.save()
+			return
+		}
+	}
+}
+
 // LockGroup 手动切换后锁定一段时间，期间调度器不自动切走
 func (s *Store) LockGroup(groupID int64, d time.Duration) {
 	s.mu.Lock()
@@ -1395,19 +1437,46 @@ func (s *Store) Audit(groupID, from, to int64, reason string) {
 	_ = s.save()
 }
 
+// alertDedupWindow 同一条告警多久之内只记一次。
+// 调度器 30 秒一轮巡检，条件不消失就一轮一条，配上企微推送就是刷屏。
+const alertDedupWindow = 600
+
 func (s *Store) Alert(groupID, nodeID int64, level, msg string) {
+	s.alert(groupID, nodeID, level, msg, true)
+}
+
+// AlertFresh 记一条告警，跳过「同内容 10 分钟内不重复」。
+//
+// 给那些调用方自己带着状态标记的场合用：分组级的「没得可切」这类条件
+// 一直成立，靠分组上的标记保证只报一次；条件解除后再犯时，
+// 不该被去重窗口挡住。
+func (s *Store) AlertFresh(groupID, nodeID int64, level, msg string) {
+	s.alert(groupID, nodeID, level, msg, false)
+}
+
+func (s *Store) alert(groupID, nodeID int64, level, msg string, dedup bool) {
 	s.mu.Lock()
-	// 同内容 10 分钟内不重复
-	for i := len(s.db.Alerts) - 1; i >= 0 && i > len(s.db.Alerts)-20; i-- {
-		a := s.db.Alerts[i]
-		if a.Message == msg && a.NodeID == nodeID && time.Now().Unix()-a.At < 600 {
-			s.mu.Unlock()
-			return
+	now := time.Now().Unix()
+	key := level + "|" + itoa(int(groupID)) + "|" + itoa(int(nodeID)) + "|" + msg
+	if s.lastAlert == nil {
+		s.lastAlert = make(map[string]int64)
+	}
+	if t, ok := s.lastAlert[key]; dedup && ok && now-t < alertDedupWindow {
+		s.mu.Unlock()
+		return
+	}
+	s.lastAlert[key] = now
+	// 表别无限长：消息里可能带错误原文，种类会变多
+	if len(s.lastAlert) > 200 {
+		for k, t := range s.lastAlert {
+			if now-t >= alertDedupWindow {
+				delete(s.lastAlert, k)
+			}
 		}
 	}
 	a := Alert{
 		ID: s.nextID(), GroupID: groupID, NodeID: nodeID,
-		Level: level, Message: msg, At: time.Now().Unix(),
+		Level: level, Message: msg, At: now,
 	}
 	s.db.Alerts = append(s.db.Alerts, a)
 	if len(s.db.Alerts) > 1000 {

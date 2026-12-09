@@ -290,3 +290,72 @@ func TestCycleResetKeepsCurrentWhenNoneUsable(t *testing.T) {
 	}
 	_ = n
 }
+
+// 条件告警只报一次：「分组内没有可用节点」这种会一直成立到人加机器，
+// 每 30 秒巡检报一条、还跟着企微推送，就是刷屏
+func TestNoUsableAlertOnce(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _ := s.CreateGroup(Group{Name: "g1", DNSName: "t.example.com", DNSTTL: 60})
+	n, _ := s.CreateNode(Node{GroupID: g.ID, Name: "a", Token: "t1", IP: "10.0.0.1",
+		QuotaBytes: 180 * 1024 * 1024 * 1024})
+	s.SetStatus(n.ID, StatusExhausted) // 有 IP 但不可用：没得可切
+
+	sch := NewScheduler(s, &NoopDNS{}, &Config{})
+
+	count := func() int {
+		c := 0
+		for _, a := range s.Alerts(false) {
+			if a.Message == "分组内没有可用节点" {
+				c++
+			}
+		}
+		return c
+	}
+
+	// 连续三轮巡检（每轮都拿一份新的分组快照，跟 tickGroup 一样）
+	for i := 0; i < 3; i++ {
+		gg := s.Group(g.ID)
+		sch.switchTo(gg, nil, s.Exits(g.ID), "init")
+	}
+	if got := count(); got != 1 {
+		t.Fatalf("条件告警只该报一次，实际 %d 条", got)
+	}
+
+	// 重新能切了 -> 标记解除 -> 下次真没得切时再报一次
+	s.SetGroupNoUsable(g.ID, false)
+	gg := s.Group(g.ID)
+	sch.switchTo(gg, nil, s.Exits(g.ID), "init")
+	if got := count(); got != 2 {
+		t.Fatalf("解除后应重新报一次，实际累计 %d 条", got)
+	}
+}
+
+// 去重要扛得住中间插进别的告警：巡检一轮可能同时产出好几条
+func TestAlertDedupSurvivesInterleaving(t *testing.T) {
+	s, err := OpenStore(filepath.Join(t.TempDir(), "data.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := func(msg string) int {
+		c := 0
+		for _, a := range s.Alerts(false) {
+			if a.Message == msg {
+				c++
+			}
+		}
+		return c
+	}
+
+	s.Alert(1, 0, "error", "分组内已无可用节点，域名停在原处")
+	for i := 0; i < 60; i++ {
+		s.Alert(1, int64(i+10), "error", "探活失败，已剔除")
+	}
+	s.Alert(1, 0, "error", "分组内已无可用节点，域名停在原处")
+
+	if got := count("分组内已无可用节点，域名停在原处"); got != 1 {
+		t.Fatalf("插了 60 条别的告警之后仍应只记 1 条，实际 %d 条", got)
+	}
+}
