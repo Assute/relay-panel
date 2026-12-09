@@ -404,7 +404,12 @@ function probeCell(x){
     : '';
   if(!n.probe_done) return `<span class="dim">探测中…</span>${tgt}`;
   if(n.unreachable){
-    return `<span style="color:var(--err)">连续超时 ${n.probe_fails}/3</span>${tgt}`;
+    // 待恢复期间节点还在每分钟探，连续成功够 3 次会自己放回来，
+    // 这里把「回来多少了」显示出来，别只写个 0/3 让人以为坏了
+    const oks = n.probe_oks || 0;
+    return oks > 0
+      ? `<span style="color:var(--warn)">已连续正常 ${oks}/3，够数自动放回</span>${tgt}`
+      : `<span style="color:var(--err)">连续超时 ${n.probe_fails}/3</span>${tgt}`;
   }
   if(n.probe_ok){
     return `<span style="color:var(--ok)">通 ${n.probe_rtt_ms||0}ms</span>${tgt}`;
@@ -928,7 +933,7 @@ function viewNodes(){
             <button class="icon ghost" title="复制对接命令" onclick="nodeCmd(${n.id})">${I.copy}</button>
             ${outdate?`<button class="icon ghost" title="更新到 ${esc(nodeTarget)}" onclick="updateNodes(${n.id})" style="color:var(--warn)">${I.sync}</button>`:''}
             <button class="icon ghost" title="编辑" onclick="dlgNode(${n.id})">${I.edit}</button>
-            ${(n.unreachable||n.status==='poweredoff')?`<button class="icon ghost" title="${n.status==='poweredoff'?'恢复调度（先在商家面板开机；用量没清零会被立刻再关掉）':'恢复调度（确认已能连上游）'}" onclick="recoverNode(${n.id})" style="color:var(--ok)">${I.refresh}</button>`:''}
+            ${(n.unreachable||n.status==='poweredoff')?`<button class="icon ghost" title="${n.status==='poweredoff'?'恢复调度（先在商家面板开机；用量没清零会被立刻再关掉）':'立即恢复（等不及自动放回时点这个）'}" onclick="recoverNode(${n.id})" style="color:var(--ok)">${I.refresh}</button>`:''}
             ${isCur?'':(n.ip?`<button class="icon ghost" title="切到这台" onclick="promote(${n.id})">${I.swap}</button>`:`<button class="icon ghost" disabled title="IP 未上报，无法切换">${I.swap}</button>`)}
             <button class="icon ghost" title="清零本周期" onclick="resetNode(${n.id})">${I.broom}</button>
             <button class="icon ghost" title="删除" onclick="delNode(${n.id})">${I.trash}</button>

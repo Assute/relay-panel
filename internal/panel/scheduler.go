@@ -483,7 +483,7 @@ func (s *Scheduler) switchTo(g *Group, from *Node, nodes []Node, reason string) 
 		case "dead":
 			s.store.Alert(g.ID, cand.ID, "warn", "上一台失联，已切到 "+cand.Name+tag)
 		case "unreachable":
-			s.store.Alert(g.ID, cand.ID, "warn", "上一台连不上上游，已切到 "+cand.Name+tag+"（原节点需人工恢复）")
+			s.store.Alert(g.ID, cand.ID, "warn", "上一台连不上上游，已切到 "+cand.Name+tag+"（原节点探测恢复后自动放回）")
 		case "shutdown":
 			// 关机那条路自己还会再报一条「已关机」，这里只说切走了
 			s.store.Alert(g.ID, cand.ID, "warn", "上一台到关机额度，已切到 "+cand.Name+tag)

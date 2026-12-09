@@ -1376,7 +1376,7 @@ func (a *API) agentStats(w http.ResponseWriter, r *http.Request) {
 			RxBps: rs.RxBps, TxBps: rs.TxBps, Conns: rs.Conns,
 		})
 	}
-	becameBad := a.store.UpdateMetrics(nodeID, Metrics{
+	becameBad, recovered := a.store.UpdateMetrics(nodeID, Metrics{
 		RxBps: in.RxBps, TxBps: in.TxBps,
 		CPUPct: in.CPUPct, MemPct: in.MemPct, DiskPct: in.DiskPct,
 		Iface:       in.Iface,
@@ -1394,10 +1394,20 @@ func (a *API) agentStats(w http.ResponseWriter, r *http.Request) {
 			log.Printf("node %d (%s): 上游连续 %d 次不通（%s），标记为待恢复",
 				n.ID, n.Name, in.ProbeFails, in.ProbeTarget)
 			a.store.Alert(n.GroupID, n.ID, "error",
-				fmt.Sprintf("节点 %s 连不上上游 %s（连续 %d 次），已切走，需人工恢复",
+				fmt.Sprintf("节点 %s 连不上上游 %s（连续 %d 次），已切走，待恢复",
 					n.Name, in.ProbeTarget, in.ProbeFails))
 		}
 		a.kick() // 立刻巡检，不用等下一个 30 秒
+	}
+	if recovered {
+		if n := a.store.Node(nodeID); n != nil {
+			log.Printf("node %d (%s): 上游连续 %d 次正常，解除待恢复",
+				n.ID, n.Name, probeRecoverLimit)
+			a.store.Alert(n.GroupID, n.ID, "info",
+				fmt.Sprintf("节点 %s 上游已恢复正常（连续 %d 次探测通过），重新参与调度",
+					n.Name, probeRecoverLimit))
+		}
+		a.kick()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

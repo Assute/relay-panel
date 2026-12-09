@@ -297,3 +297,50 @@ func TestProbeTargetCustomWins(t *testing.T) {
 		t.Fatalf("清空自定义目标后应回退到默认目标 %q，实际 %q", defaultProbeTarget, got)
 	}
 }
+
+// 上游探测恢复：连续三次正常就自己解除待恢复
+func TestProbeAutoRecover(t *testing.T) {
+	s, id := newTestStore(t)
+
+	stats := func(fails int, ok bool) (bool, bool) {
+		return s.UpdateMetrics(id, Metrics{
+			ProbeDone: true, ProbeOK: ok, ProbeFails: fails,
+			ProbeTarget: "gd-cu-v4.example:80", ProbeAt: 1,
+		})
+	}
+
+	// 连续三次不通 -> 封
+	stats(1, false)
+	stats(2, false)
+	if bad, _ := stats(3, false); !bad {
+		t.Fatal("连续三次不通应标记待恢复")
+	}
+	if got := s.Node(id).Status; got != StatusUnreachable {
+		t.Fatalf("状态应为 %s，实际 %s", StatusUnreachable, got)
+	}
+
+	// 通一次不放行：临界状态来回切才是要防的
+	if _, rec := stats(0, true); rec {
+		t.Fatal("单次通不该解封")
+	}
+	if s.Node(id).Status != StatusUnreachable {
+		t.Fatal("单次通之后还是待恢复")
+	}
+	// 中间断一次，计数重来
+	stats(1, false)
+	if n := s.Node(id); n.ProbeOKs != 0 {
+		t.Fatalf("失败应把连续成功清零，实际 %d", n.ProbeOKs)
+	}
+	stats(0, true)
+	stats(0, true)
+	if _, rec := stats(0, true); !rec {
+		t.Fatal("连续三次正常应自动解封")
+	}
+	n := s.Node(id)
+	if n.Unreachable || n.Status != StatusStandby {
+		t.Fatalf("应回到待命，实际 unreachable=%v status=%s", n.Unreachable, n.Status)
+	}
+	if n.ProbeOKs != 0 || n.ProbeFails != 0 {
+		t.Fatalf("解封应把计数清零，实际 oks=%d fails=%d", n.ProbeOKs, n.ProbeFails)
+	}
+}

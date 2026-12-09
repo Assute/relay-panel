@@ -135,6 +135,9 @@ type Node struct {
 	ProbeOK     bool   `json:"probe_ok"`
 	ProbeDone   bool   `json:"probe_done"` // 节点是否已经出过结果
 	ProbeFails  int    `json:"probe_fails"` // 连续失败次数，成功即归零
+	// ProbeOKs 「待恢复」期间连续探测成功的次数。够数就自动放回来，
+	// 不用人手点。单次通不放行——临界状态放行会变成来回切。
+	ProbeOKs int `json:"probe_oks"`
 	ProbeAt     int64  `json:"probe_at"`
 	ProbeRTT    int64  `json:"probe_rtt_ms"`
 	ProbeErr    string `json:"probe_err"`
@@ -886,7 +889,7 @@ type Metrics struct {
 // 下一次心跳（15 秒）会把内存里的值顺带写进 data.json。
 //
 // 返回 true 表示这一轮把节点判成了「上游不通」，调用方要立刻让调度器巡检。
-func (s *Store) UpdateMetrics(nodeID int64, m Metrics) (becameUnreachable bool) {
+func (s *Store) UpdateMetrics(nodeID int64, m Metrics) (becameUnreachable, recovered bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.db.Nodes {
@@ -906,13 +909,40 @@ func (s *Store) UpdateMetrics(nodeID int64, m Metrics) (becameUnreachable bool) 
 		n.ProbeFails = m.ProbeFails
 		n.ProbeAt, n.ProbeRTT, n.ProbeErr = m.ProbeAt, m.ProbeRTT, m.ProbeErr
 
-		// 连续三次不通：这个节点接不了流量了，标成待恢复等人工处理。
+		// 连续探测成功多少次了。节点每分钟探一轮，成功一次就清零失败计数，
+		// 这里单独数「连续成功」，用来决定什么时候解除封禁。
+		if m.ProbeDone {
+			if m.ProbeOK {
+				n.ProbeOKs++
+			} else {
+				n.ProbeOKs = 0
+			}
+		}
+
+		// 连续三次不通：这个节点接不了流量了，标成待恢复。
 		// 只标一次——之后它每分钟都会继续报不通，不重复告警也不反复切。
-		// 注意：探通了也不自动解封，这是有意的，避免在临界状态来回切。
 		if m.ProbeFails >= probeFailLimit && !n.Unreachable {
 			n.Unreachable = true
+			n.ProbeOKs = 0
 			n.Status = StatusUnreachable
 			becameUnreachable = true
+		}
+
+		// 连续三次正常：自己解除封禁，回待命。
+		//
+		// 原来这里是「探通了也不自动解封，必须人工点恢复」，理由是临界状态
+		// 会来回切。但那样一来，一条线路抖三分钟就把这台机器封到月底——
+		// 实际经常是上游自己好了，面板还挂着「待恢复」。
+		// 改成对称的：三次不通封、三次连续通解封，中间的单次通/断都不算数。
+		if n.Unreachable && n.ProbeOKs >= probeRecoverLimit {
+			n.Unreachable = false
+			n.ProbeOKs = 0
+			n.ProbeFails = 0
+			n.ProbeErr = ""
+			if n.Status == StatusUnreachable {
+				n.Status = StatusStandby
+			}
+			recovered = true
 		}
 
 		now := time.Now().Unix()
@@ -920,9 +950,9 @@ func (s *Store) UpdateMetrics(nodeID int64, m Metrics) (becameUnreachable bool) 
 			n.FirstSeen = now
 		}
 		n.LastSeen = now // 掉线判断也跟着这个走，不用等下一次心跳
-		return
+		return becameUnreachable, recovered
 	}
-	return false
+	return false, false
 }
 
 // RecoverNode 人工恢复：解除「上游不通」的封禁，重新参与调度。
@@ -940,6 +970,7 @@ func (s *Store) RecoverNode(nodeID int64) *Node {
 		}
 		n.Unreachable = false
 		n.ProbeFails = 0
+		n.ProbeOKs = 0
 		n.ProbeErr = ""
 		// 关机标记也一起清：恢复的意思是「这台重新受调度器管」，
 		// 留着标记它就再也不会因为关机额度被关（除非又清零一次）。
@@ -1461,6 +1492,11 @@ func reviveStatus(n *Node) {
 		}
 	}
 }
+
+// probeRecoverLimit 连续探测正常几次就自动解除「待恢复」。
+// 和 probeFailLimit 对称：三次不通封、三次连续通解封。
+// 节点每分钟探一轮，所以最快三分钟后自己回来。
+const probeRecoverLimit = 3
 
 // resetGiveUp 清零信号最多重发多久。过了就认账，把节点报的数当真。
 // 心跳 15 秒一次，两分钟等于最多补发 8 次，足够扛住偶发的请求丢失。
