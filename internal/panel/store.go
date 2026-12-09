@@ -87,6 +87,13 @@ type Node struct {
 	// 切换只改 DNS，旧机器上的 relay-node 照跑，存量长连接不认 DNS，
 	// 拦不住最后那几 GB —— 只有关机拦得住。
 	ShutdownBytes int64 `json:"shutdown_bytes"`
+	// ResetFrom 点清零那一刻的用量。节点真把起点推上去之后，它报上来的
+	// used 一定比这个数小——节点端不上报周期起点（beat 里那个字段从来没填过），
+	// 判断信号送到没有只能看数掉没掉。
+	ResetFrom int64 `json:"reset_from,omitempty"`
+	// ResetAt 发起清零的时间。信号最多重发两分钟就认账：
+	// 否则一个一直送不到的响应能把这台节点的计数永久钉在 0。
+	ResetAt int64 `json:"reset_at,omitempty"`
 	// PoweroffAt 已执行关机的时间戳。0 = 没关过。
 	// 关过就不再重复发命令：机器断电后心跳停了，用量冻在额度上，
 	// 每 30 秒巡检都会再次命中这条线。
@@ -615,6 +622,9 @@ func (s *Store) UpdateNode(n Node) error {
 			// 关机标记同理：它是「已经发过 poweroff」的证据，
 			// 编辑对话框里的旧副本不能把它抹掉，否则每改一次设置就重关一次机。
 			n.PoweroffAt = s.db.Nodes[i].PoweroffAt
+			// 清零的中间状态也只由 ResetNodeCycle/AcceptBeat 写
+			n.ResetFrom = s.db.Nodes[i].ResetFrom
+			n.ResetAt = s.db.Nodes[i].ResetAt
 			// 实时观测值同理，编辑不该把它们清成 0
 			n.RxBps = s.db.Nodes[i].RxBps
 			n.TxBps = s.db.Nodes[i].TxBps
@@ -1059,12 +1069,24 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, resetCycle bool) {
 			// 响应丢了下一跳还能补发，不会一次没送到就永远清不掉。
 			resetCycle := false
 			if n.CycleStartPending {
-				if b.CycleStart >= n.CycleStartNic {
-					// 节点已经把起点推到现在了：这一跳起它的 used 就是新周期的数
+				// 节点到底把起点推上去了没有，看它报的 used：
+				// 重置之后必然比「点清零那一刻」小。
+				//
+				// 不能拿 beat 里的 cycle_start 来判——节点端那个字段从来没填过，
+				// 永远是 0，判「>= 起点」永远不成立，用量就会被永久钉在 0。
+				//
+				// 两分钟还没等到数掉下来就认账：宁可显示一个没清掉的真数，
+				// 也不能因为一个送不到的响应把这台机器永久停摆。
+				dropped := *b.Used < n.ResetFrom
+				// ResetAt 为 0 是上一版留下的死锁状态（那时还没有这两个字段，
+				// 判定条件永远不成立）。这种节点直接认账，让它们自己爬出来。
+				expired := n.ResetAt == 0 || time.Now().Unix()-n.ResetAt > resetGiveUp
+				if dropped || expired {
 					n.CycleStartPending = false
+					n.ResetFrom = 0
+					n.ResetAt = 0
 					n.UsedBytes = *b.Used
 				} else {
-					// 还没采纳：继续发信号，这一跳不采信它的旧账
 					resetCycle = true
 					n.UsedBytes = 0
 				}
@@ -1131,6 +1153,8 @@ func (s *Store) AcceptBeat(b Beat) (wantVersion int64, resetCycle bool) {
 			// 面板刚要求重置：用面板给的值，并让节点抄走
 			resetCycle = true
 			n.CycleStartPending = false
+			n.ResetFrom = 0
+			n.ResetAt = 0
 		case n.NeedAlign:
 			// 面板主动要求重来（周期重置、改口径、计数器归零）
 			n.CycleStartNic = nicAcc
@@ -1393,6 +1417,9 @@ func (s *Store) ResetNodeCycle(nodeID int64) {
 	defer s.mu.Unlock()
 	for i := range s.db.Nodes {
 		if s.db.Nodes[i].ID == nodeID {
+			// 先记下清零前的用量，等它掉到这条线以下才算节点真的清了。
+			// 顺序不能反：下面第一件事就是把 UsedBytes 抹成 0。
+			before := s.db.Nodes[i].UsedBytes
 			s.db.Nodes[i].CycleStartNic = s.db.Nodes[i].NicReported
 			s.db.Nodes[i].UsedBytes = 0
 			s.db.Nodes[i].AccountMigrated = true
@@ -1400,7 +1427,9 @@ func (s *Store) ResetNodeCycle(nodeID int64) {
 			// 用 Pending 而不是 NeedAlign：清零那一刻就把起点定在当前计数器，
 			// 而不是等下一跳再对齐（那样会把清零后新涨的量也吞掉）。
 			s.db.Nodes[i].CycleStartPending = true
-			s.db.Nodes[i].LastCycleAt = time.Now().Unix()
+			s.db.Nodes[i].ResetFrom = before
+			s.db.Nodes[i].ResetAt = time.Now().Unix()
+			s.db.Nodes[i].LastCycleAt = s.db.Nodes[i].ResetAt
 			// 新周期从 0 开始，上一轮关机的标记必须一起清掉，
 			// 否则这台开机回来也永远不会再被关机额度管到。
 			s.db.Nodes[i].PoweroffAt = 0
@@ -1417,6 +1446,11 @@ func (s *Store) ResetNodeCycle(nodeID int64) {
 func (s *Store) CycleReset(nodeID int64) {
 	s.ResetNodeCycle(nodeID)
 }
+
+// resetGiveUp 清零信号最多重发多久。过了就认账，把节点报的数当真。
+// 心跳 15 秒一次，两分钟等于最多补发 8 次，足够扛住偶发的请求丢失。
+// 变量而不是常量：测试里要把它压成 0 来验证「超时认账」这条路。
+var resetGiveUp int64 = 120
 
 // i64ptr 取个指针，用来区分「不动」（nil）和「设成 0」（清掉起点）。
 func i64ptr(v int64) *int64 { return &v }

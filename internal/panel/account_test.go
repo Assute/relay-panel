@@ -276,65 +276,105 @@ func TestNodeReportedUsageWins(t *testing.T) {
 // 账本挪到节点之后（节点自己报 used_bytes），面板只是存数的那一头：
 // 人工清零只改面板的值，节点下一跳又把自己那一份旧账报回来，
 // 界面上就成了「清完两秒又变回去」。信号必须走 reset_cycle 发下去。
+//
+// 判定「节点采纳了没有」只能看它报的 used 掉没掉——节点端的 beat 里
+// cycle_start 从来没填过，永远是 0，拿它判会永远判不成立，用量被钉死在 0。
 func TestResetCycleReachesNodeReportedPath(t *testing.T) {
 	s, id := newTestStore(t)
 	const G = int64(1024 * 1024 * 1024)
 
-	used := 190 * G
-	if _, reset := s.AcceptBeat(Beat{
-		NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G, Version: 1,
-	}); reset {
-		t.Fatal("普通心跳不该要求重置")
-	}
-	if got := s.Node(id).UsedBytes; got != used {
-		t.Fatalf("用量应存节点报的 190G，实际 %d", got/G)
+	// 节点上报时 cycle_start 恒为 0，跟真实节点一致
+	beat := func(usedGB int64) (bool, int64) {
+		used := usedGB * G
+		_, reset := s.AcceptBeat(Beat{
+			NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G,
+			CycleStart: 0, Version: 1,
+		})
+		return reset, s.Node(id).UsedBytes
 	}
 
-	// 人工清零
+	if reset, used := beat(190); reset || used != 190*G {
+		t.Fatalf("普通心跳不该要求重置，实际 reset=%v used=%dG", reset, used/G)
+	}
+
 	s.ResetNodeCycle(id)
 	if got := s.Node(id).UsedBytes; got != 0 {
 		t.Fatalf("清零后面板应显示 0，实际 %d", got/G)
 	}
 
-	// 下一跳：节点还没收到信号，仍报 190G
-	_, reset := s.AcceptBeat(Beat{
-		NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G,
-		CycleStart: 0, Version: 1,
-	})
-	if !reset {
-		t.Fatal("清零后必须把 reset_cycle 发下去")
+	// 节点还没收到信号，仍报 190G —— 这一跳不能采信
+	if reset, used := beat(190); !reset || used != 0 {
+		t.Fatalf("应发信号且面板保持 0，实际 reset=%v used=%dG", reset, used/G)
 	}
-	if got := s.Node(id).UsedBytes; got != 0 {
-		t.Fatalf("这一跳不该采信节点的旧账，实际 %d", got/G)
+	// 响应丢了：下一跳继续发
+	if reset, used := beat(190); !reset || used != 0 {
+		t.Fatalf("信号要一直发到数掉下来，实际 reset=%v used=%dG", reset, used/G)
 	}
 
-	// 响应丢了：下一跳还要继续发
-	if _, reset := s.AcceptBeat(Beat{
-		NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G,
-		CycleStart: 0, Version: 1,
-	}); !reset {
-		t.Fatal("节点还没采纳，信号要一直发")
+	// 节点采纳后自己从 0 开始报
+	if reset, used := beat(0); reset || used != 0 {
+		t.Fatalf("数掉下来就该认账，实际 reset=%v used=%dG", reset, used/G)
 	}
-
-	// 节点采纳：起点推到当前，报 used=0
-	zero := int64(0)
-	if _, reset := s.AcceptBeat(Beat{
-		NodeID: id, NicAcc: 190 * G, Used: &zero, NicRx: 90 * G, NicTx: 100 * G,
-		CycleStart: 190 * G, Version: 1,
-	}); reset {
-		t.Fatal("采纳之后不该再要求重置")
-	}
-	if got := s.Node(id).UsedBytes; got != 0 {
-		t.Fatalf("采纳后用量应为 0，实际 %d", got/G)
-	}
-
 	// 之后正常累加
-	next := int64(3 * G)
-	s.AcceptBeat(Beat{
-		NodeID: id, NicAcc: 193 * G, Used: &next, NicRx: 90 * G, NicTx: 103 * G,
-		CycleStart: 190 * G, Version: 1,
+	if reset, used := beat(3); reset || used != 3*G {
+		t.Fatalf("清零后应能正常累加，实际 reset=%v used=%dG", reset, used/G)
+	}
+}
+
+// 信号一直送不到：两分钟后认账，不能永久钉在 0
+func TestResetGivesUpAfterTimeout(t *testing.T) {
+	s, id := newTestStore(t)
+	const G = int64(1024 * 1024 * 1024)
+
+	used := 190 * G
+	s.AcceptBeat(Beat{NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G, Version: 1})
+	s.ResetNodeCycle(id)
+
+	old := resetGiveUp
+	resetGiveUp = -1 // 假装早就超时了
+	defer func() { resetGiveUp = old }()
+
+	// 节点一次都没重置成功，照旧报 190G
+	_, reset := s.AcceptBeat(Beat{
+		NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G, Version: 1,
 	})
-	if got := s.Node(id).UsedBytes; got != next {
-		t.Fatalf("清零后应能正常累加，实际 %d", got/G)
+	if reset {
+		t.Fatal("超时之后不该再发信号")
+	}
+	if got := s.Node(id).UsedBytes; got != used {
+		t.Fatalf("超时后应采信节点报的数，实际 %dG", got/G)
+	}
+	if s.Node(id).CycleStartPending {
+		t.Fatal("超时后应清掉 pending")
+	}
+}
+
+// 上一版留下的死锁：pending 但没有 reset_at，更新后必须自己爬出来
+func TestStuckResetRecoversOnUpgrade(t *testing.T) {
+	s, id := newTestStore(t)
+	const G = int64(1024 * 1024 * 1024)
+
+	used := 190 * G
+	s.AcceptBeat(Beat{NodeID: id, NicAcc: 190 * G, Used: &used, NicRx: 90 * G, NicTx: 100 * G, Version: 1})
+
+	// 造出「旧版本卡住」的状态：置了 pending，但没有 ResetFrom/ResetAt
+	n := *s.Node(id)
+	n.CycleStartPending = true
+	n.ResetFrom = 0
+	n.ResetAt = 0
+	n.UsedBytes = 0
+	if err := s.UpdateNode(n); err != nil {
+		t.Fatal(err)
+	}
+
+	zero := int64(0)
+	_, reset := s.AcceptBeat(Beat{
+		NodeID: id, NicAcc: 190 * G, Used: &zero, NicRx: 90 * G, NicTx: 100 * G, Version: 1,
+	})
+	if reset {
+		t.Fatal("卡住的状态更新后不该再发信号")
+	}
+	if s.Node(id).CycleStartPending {
+		t.Fatal("卡住的状态应被清掉，否则用量永远停在 0")
 	}
 }
