@@ -159,7 +159,22 @@ func usable(n Node) bool {
 	case StatusDisabled, StatusExhausted, StatusDraining, StatusUnreachable, StatusPoweredOff:
 		return false
 	}
+	// 用量已经到切换线的不能再当候选。
+	//
+	// 状态字段跟不上额度：额度是人手改的，改小了以后这台明明已经用满，
+	// 状态还停在「待命」，调度器下一轮可能又把它挑走——它一到手就又超线，
+	// 再切走，两台机器来回抖。所以这里按用量现算，不看状态。
+	if spent(&n) {
+		return false
+	}
 	return true
+}
+
+// spent 用量是否已经到（或超过）切换额度。
+// 额度 0 表示不限量，永远不算用尽。
+func spent(n *Node) bool {
+	lim := switchLimit(n)
+	return lim > 0 && n.UsedBytes >= lim
 }
 
 // candidates 按轮换顺序排好的候选列表

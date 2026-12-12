@@ -485,6 +485,14 @@ function dt(ts){
   if(!ts) return '—';
   return new Date(ts*1000).toLocaleString('zh-CN',{hour12:false});
 }
+// 用量到切换额度的，状态列直接显示「已用尽」。
+// 额度是人手改的，改小之后后台状态还停在「待命」，不按用量补一刀的话
+// 界面上一直显示待命，而调度器其实已经不拿它当候选了。
+function liveStatus(n){
+  const spent = n.quota_bytes>0 && n.used_bytes>=n.quota_bytes;
+  if(spent && (n.status==='standby'||n.status==='online')) return 'exhausted';
+  return n.status;
+}
 function statusTag(st){
   const m = {
     online:['t-ok','运行中'], standby:['t-grey','待命'], pending:['t-grey','未接入'],
@@ -723,7 +731,7 @@ function viewHome(){
           <td class="dim mono">${n.sort_order}</td>
           <td>${esc(n.name)}${isCur?' <span class="tag t-info">当前</span>':''}${n.is_backup?' <span class="tag t-warn">备用</span>':''}
             <div class="dim sm mono">${n.ip?esc(n.ip):'<span style="color:var(--warn)">IP 待上报</span>'}</div></td>
-          <td>${statusTag(n.status)}</td>
+          <td>${statusTag(liveStatus(n))}</td>
           <td class="sm rate" data-f="rate">↑ ${rateCell(x,'up')}<br>↓ ${rateCell(x,'down')}</td>
           <td data-f="usage">${usageCell(x)}</td>
           <td class="sm dim" data-f="seen">${ago(n.last_seen)}</td>
@@ -920,7 +928,7 @@ function viewNodes(){
             <div class="dim sm mono">${n.ip?esc(n.ip):'<span style="color:var(--warn)">IP 待上报</span>'} · ${esc(n.iface||'—')} · ${esc(n.bill_mode||'—')} · ${rttText(n.rtt)}</div>
             <div class="dim sm mono" style="opacity:.75">节点端 ${esc(n.agent_stamp||'未知（旧版二进制）')}</div></span>
             </span></td>
-          <td>${statusTag(n.status)}
+          <td>${statusTag(liveStatus(n))}
             <div class="sm" style="margin-top:3px">
               <span class="dim">${x.online?'在线':'离线'}</span></div></td>
           <td class="sm rate" data-f="up">${rateCell(x,'up')}</td>

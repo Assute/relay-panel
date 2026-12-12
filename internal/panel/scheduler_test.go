@@ -362,3 +362,40 @@ func TestReviveOnBeat(t *testing.T) {
 		}
 	}
 }
+
+// 用量到切换额度的节点不能再当候选，哪怕状态还写着「待命」
+func TestSpentNotCandidate(t *testing.T) {
+	const G = int64(1024 * 1024 * 1024)
+	now := time.Now().Unix()
+
+	// 手改额度把人改小了：用量 149G > 新额度 149G（等于也算满）
+	n := Node{ID: 1, IP: "10.0.0.1", Status: StatusStandby, QuotaBytes: 149 * G, UsedBytes: 149 * G, LastSeen: now}
+	if !spent(&n) {
+		t.Fatal("用量等于额度应算用尽")
+	}
+	if usable(n) {
+		t.Fatal("用满的节点不该当候选")
+	}
+
+	// 差一点就还能用
+	n.UsedBytes = 148 * G
+	if spent(&n) || !usable(n) {
+		t.Fatal("没用满的节点应该还能当候选")
+	}
+
+	// 不限量永远不算用尽
+	free := Node{ID: 2, IP: "10.0.0.2", Status: StatusStandby, UsedBytes: 9999 * G, LastSeen: now}
+	if spent(&free) || !usable(free) {
+		t.Fatal("不限量的节点不该被判用尽")
+	}
+
+	// 候选列表里也要排掉用满的，否则切过去下一轮又超线，来回抖
+	nodes := []Node{
+		{ID: 1, IP: "10.0.0.1", SortOrder: 1, Status: StatusStandby, QuotaBytes: 149 * G, UsedBytes: 149 * G, LastSeen: now},
+		{ID: 2, IP: "10.0.0.2", SortOrder: 2, Status: StatusStandby, QuotaBytes: 180 * G, UsedBytes: 10 * G, LastSeen: now},
+	}
+	got := candidates(nodes, nil)
+	if len(got) != 1 || got[0].ID != 2 {
+		t.Fatalf("只该剩下节点 2，实际 %v", idsOf(got))
+	}
+}
