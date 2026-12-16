@@ -1827,9 +1827,20 @@ async function saveRule(id){
 }
 
 /* ---------- 批量导入 / 导出 ---------- */
+// 线路页是全部分组一屏列出来的，顶栏那个分组下拉又给藏了，
+// 所以导入/导出必须在弹窗里明确选一次分组：
+// 原来按钮直接用 S.cur——线路页上它多半是第一组，人看不见就导错了地方。
+function groupOptions(defId){
+  return (S.groups||[]).map(x=>`<option value="${x.group.id}" ${x.group.id===defId?'selected':''}>${esc(x.group.name)}</option>`).join('');
+}
+
 function dlgImport(){
+  const defId = (S.cur && S.cur.id) || ((S.groups[0]||{}).group||{}).id || 0;
   modal('批量导入线路', `
-    <p class="hint" style="margin-top:0">一行一个 JSON，和 Nyanpass 格式兼容，可直接贴：</p>
+    <label>导入到分组</label>
+    <select id="imp_gid">${groupOptions(defId)}</select>
+    <div class="hint">线路进这个分组，跟着这组的节点走。</div>
+    <p class="hint">一行一个 JSON，和 Nyanpass 格式兼容，可直接贴：</p>
     <pre style="margin-bottom:12px">{"dest":["1.2.3.4:443"],"listen_port":25380,"name":"日本"}</pre>
     <label>粘贴内容</label>
     <textarea id="imp_text" rows="9" spellcheck="false"
@@ -1847,8 +1858,9 @@ async function doImport(){
   const text = ($('#imp_text')?.value||'').trim();
   if(!text){ setMsg('#imp_msg','内容为空', false); return; }
   setMsg('#imp_msg','导入中…','');
+  const gid = parseInt($('#imp_gid')?.value||'0',10) || (S.cur && S.cur.id);
   try{
-    const r = await api('POST','/api/groups/'+S.cur.id+'/rules/import',{text});
+    const r = await api('POST','/api/groups/'+gid+'/rules/import',{text});
     let msg = `新增 ${r.created} 条`;
     if(r.skipped) msg += `，跳过 ${r.skipped} 条`;
     if(r.errors && r.errors.length) msg += '\n' + r.errors.slice(0,8).join('\n');
@@ -1858,14 +1870,19 @@ async function doImport(){
   }catch(e){ setMsg('#imp_msg', e.message, false); }
 }
 
-async function dlgExport(){
+async function dlgExport(gid){
+  const id = gid || (S.cur && S.cur.id) || ((S.groups[0]||{}).group||{}).id;
+  const grp = ((S.groups||[]).find(x=>x.group.id===id)||{}).group || {};
   try{
-    const resp = await fetch('/api/groups/'+S.cur.id+'/rules/export');
+    const resp = await fetch('/api/groups/'+id+'/rules/export');
     const text = await resp.text();
     const n = text.split('\n').filter(x=>x.trim()).length;
     window.__exp = text;
+    window.__expName = grp.name || 'group';
     modal('导出线路', `
-      <p class="hint" style="margin-top:0">共 ${n} 条，和 Nyanpass 格式一致，可以直接贴过去。</p>
+      <label>从分组导出</label>
+      <select id="exp_gid" onchange="dlgExport(parseInt(this.value,10))">${groupOptions(id)}</select>
+      <p class="hint" style="margin-top:12px">「${esc(grp.name||'')}」共 ${n} 条，和 Nyanpass 格式一致，可以直接贴过去。</p>
       <pre id="exptext" style="max-height:380px;overflow:auto;font-size:11.5px;user-select:text">${esc(text || '（没有线路）')}</pre>
     `, `
       <button onclick="closeDlg()">关闭</button>
@@ -1889,7 +1906,7 @@ function downloadExport(){
   const blob = new Blob([window.__exp||''], {type:'application/x-ndjson'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'routes-'+(S.cur?.name||'group')+'.jsonl';
+  a.download = 'routes-'+(window.__expName||'group')+'.jsonl';
   a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href), 1000);
   closeDlg();
