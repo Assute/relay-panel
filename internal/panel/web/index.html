@@ -1139,7 +1139,15 @@ async function listZones(){
    ===================================================================== */
 function go(v){ S.view=v; S.sel.clear(); render(); }
 async function refresh(){ await reload(); render(); }
-async function pickGroup(id){ await loadGroup(parseInt(id,10)); render(); }
+async function pickGroup(id){
+  const gid = parseInt(id,10);
+  // 下拉框的选中项渲染的是 S.cur.id —— 只 loadGroup(id) 不改 S.cur 的话，
+  // 数据换成了新分组，下拉又被画回原来那一项
+  const hit = (S.groups||[]).find(x=>x.group.id===gid);
+  if(hit) S.cur = hit.group;
+  await loadGroup(gid);
+  render();
+}
 function toggleTheme(){
   S.theme = S.theme==='dark'?'light':'dark';
   document.documentElement.dataset.theme = S.theme;
