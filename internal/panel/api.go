@@ -194,11 +194,12 @@ func (a *API) getGroup(w http.ResponseWriter, r *http.Request) {
 }
 
 type groupIn struct {
-	Name        string `json:"name"`
-	Remark      string `json:"remark"`
-	QuotaGB     int64  `json:"quota_gb"`
-	PeakMbps    int64  `json:"peak_mbps"`
-	ProbePort   int    `json:"probe_port"`
+	Name   string `json:"name"`
+	Remark string `json:"remark"`
+	// SwitchGB / ShutdownGB 以后新加的节点默认用这两条线
+	SwitchGB    int64 `json:"switch_gb"`
+	ShutdownGB  int64 `json:"shutdown_gb"`
+	ProbePort   int   `json:"probe_port"`
 	// ProbeTarget 该组节点的连通性探测目标（host:port）
 	ProbeTarget string `json:"probe_target"`
 	DNSProvider string `json:"dns_provider"`
@@ -210,11 +211,11 @@ type groupIn struct {
 
 func (in *groupIn) toGroup() Group {
 	return Group{
-		Name:        strings.TrimSpace(in.Name),
-		Remark:      in.Remark,
-		QuotaBytes:  in.QuotaGB * 1024 * 1024 * 1024,
-		PeakBps:     in.PeakMbps * 1000 * 1000 / 8,
-		ProbePort:   in.ProbePort,
+		Name:          strings.TrimSpace(in.Name),
+		Remark:        in.Remark,
+		SwitchBytes:   in.SwitchGB * gib,
+		ShutdownBytes: in.ShutdownGB * gib,
+		ProbePort:     in.ProbePort,
 		ProbeTarget: strings.TrimSpace(in.ProbeTarget),
 		DNSProvider: in.DNSProvider,
 		DNSZone:     strings.TrimSpace(in.DNSZone),
@@ -236,6 +237,11 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(in.DNSName) == "" {
 		writeJSON(w, 400, map[string]string{"error": "域名不能为空，切流靠它"})
+		return
+	}
+	// 两个默认额度得能配上：关机线不晚于切换线等于把切换那一步省了
+	if in.SwitchGB > 0 && in.ShutdownGB > 0 && in.ShutdownGB <= in.SwitchGB {
+		writeJSON(w, 400, map[string]string{"error": "关机额度必须大于切换额度"})
 		return
 	}
 	g, err := a.store.CreateGroup(in.toGroup())
@@ -270,11 +276,17 @@ func (a *API) patchGroup(w http.ResponseWriter, r *http.Request) {
 	ng.LastSwitch = old.LastSwitch
 	ng.DNSRecordID = old.DNSRecordID
 	ng.ManualLockUntil = old.ManualLockUntil
-	if ng.QuotaBytes == 0 {
-		ng.QuotaBytes = old.QuotaBytes
+	if ng.SwitchBytes == 0 {
+		ng.SwitchBytes = old.SwitchBytes
 	}
-	if ng.PeakBps == 0 {
-		ng.PeakBps = old.PeakBps
+	if ng.ShutdownBytes == 0 {
+		ng.ShutdownBytes = old.ShutdownBytes
+	}
+	if ng.SwitchBytes > 0 && ng.ShutdownBytes > 0 && ng.ShutdownBytes <= ng.SwitchBytes {
+		writeJSON(w, 400, map[string]string{
+			"error": "关机额度必须大于切换额度（切换 " + humanBytes(ng.SwitchBytes) +
+				"，关机 " + humanBytes(ng.ShutdownBytes) + "）"})
+		return
 	}
 	if ng.DNSTTL == 0 {
 		ng.DNSTTL = old.DNSTTL
@@ -354,13 +366,25 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "名称必填"})
 		return
 	}
-	// 只拦「明确填了、但不大于切换线」的情况。
-	// 留空走默认 189 时如果配额本来就不低于 189，那就当这台不要关机线——
-	// 他填的切换线已经顶到商家上限了，没有余量可留，拦下来等于不让他建节点。
-	if in.ShutdownGB > 0 && in.QuotaGB > 0 && in.ShutdownGB <= in.QuotaGB {
-		writeJSON(w, 400, map[string]string{
-			"error": "关机额度必须大于切换额度，否则等于跳过切换直接断电"})
-		return
+	// 没填的走分组里配的默认额度（分组那两栏就是干这个的）
+	g := a.store.Group(gid)
+	sw := in.QuotaGB * gib
+	if sw <= 0 {
+		sw = g.SwitchBytes
+	}
+	sd := in.ShutdownGB * gib
+	if sd <= 0 {
+		sd = g.ShutdownBytes
+	}
+	// 明确填了还不合法的直接拦；走默认值撞上的，当这台不要关机线——
+	// 切换线已经顶到商家上限了，没有余量可留，拦下来等于不让他建节点。
+	if sw > 0 && sd > 0 && sd <= sw {
+		if in.ShutdownGB > 0 {
+			writeJSON(w, 400, map[string]string{
+				"error": "关机额度必须大于切换额度，否则等于跳过切换直接断电"})
+			return
+		}
+		sd = 0
 	}
 	// IP 可以留空：节点首次心跳时面板会从连接里识别并自动填入
 	order := 0
@@ -375,8 +399,8 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		IP:                in.IP,
 		Iface:             in.Iface,
 		BillMode:          in.BillMode,
-		QuotaBytes:        in.QuotaGB * 1024 * 1024 * 1024,
-		ShutdownBytes:     in.ShutdownGB * 1024 * 1024 * 1024,
+		QuotaBytes:        sw,
+		ShutdownBytes:     sd,
 		SortOrder:         order,
 		ProbeTargetCustom: strings.TrimSpace(in.ProbeTarget),
 		Token:             randHex(24),
@@ -1104,8 +1128,10 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 		User     string `json:"user"`
 		Password string `json:"password"`
 		QuotaGB  int64  `json:"quota_gb"`
-		Iface    string `json:"iface"`
-		BillMode string `json:"bill_mode"`
+		// ShutdownGB 关机额度，0 = 用分组默认
+		ShutdownGB int64  `json:"shutdown_gb"`
+		Iface      string `json:"iface"`
+		BillMode   string `json:"bill_mode"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
@@ -1156,6 +1182,24 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 		name = in.IP
 	}
 
+	// 没填的额度走分组里配的默认值
+	grp := a.store.Group(in.GroupID)
+	sw := in.QuotaGB * gib
+	if sw <= 0 {
+		sw = grp.SwitchBytes
+	}
+	sd := in.ShutdownGB * gib
+	if sd <= 0 {
+		sd = grp.ShutdownBytes
+	}
+	if sw > 0 && sd > 0 && sd <= sw {
+		if in.ShutdownGB > 0 {
+			writeJSON(w, 400, map[string]string{"error": "关机额度必须大于切换额度"})
+			return
+		}
+		sd = 0 // 默认值撞上了：这台不要关机线
+	}
+
 	// 同组里这台 IP 已经有节点记录：复用，只换一份新 token。
 	// 重装是很常见的操作（换系统、删了 key、装坏了），
 	// 每次都报「该分组下已有相同 IP 的节点」逼用户先删记录太别扭。
@@ -1180,6 +1224,9 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 		if in.QuotaGB > 0 {
 			upd.QuotaBytes = in.QuotaGB * 1024 * 1024 * 1024
 		}
+		if in.ShutdownGB > 0 {
+			upd.ShutdownBytes = in.ShutdownGB * 1024 * 1024 * 1024
+		}
 		if err := a.store.UpdateNode(upd); err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
@@ -1199,9 +1246,10 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 			IP:         in.IP,
 			Iface:      in.Iface,
 			BillMode:   in.BillMode,
-			QuotaBytes: in.QuotaGB * 1024 * 1024 * 1024,
-			SortOrder:  order,
-			Token:      randHex(24),
+			QuotaBytes:    sw,
+			ShutdownBytes: sd,
+			SortOrder:     order,
+			Token:         randHex(24),
 			Role:       "node",
 			Forward:    true,
 		})

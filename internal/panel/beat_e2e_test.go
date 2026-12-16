@@ -102,7 +102,7 @@ func TestStatsChannel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CreateGroup(Group{Name: "g1", DNSName: "t.example.com", QuotaBytes: 200 * 1 << 30, DNSTTL: 60}); err != nil {
+	if _, err := store.CreateGroup(Group{Name: "g1", DNSName: "t.example.com", SwitchBytes: 180 * 1 << 30, ShutdownBytes: 189 * 1 << 30, DNSTTL: 60}); err != nil {
 		t.Fatal(err)
 	}
 	n, err := store.CreateNode(Node{GroupID: 1, Name: "n1", Iface: "ens5", BillMode: "tx", Token: "tok-stats"})
@@ -206,7 +206,7 @@ func TestBeatOverHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.CreateGroup(Group{Name: "g1", DNSName: "t.example.com", QuotaBytes: 200 * GiB, DNSTTL: 60}); err != nil {
+	if _, err := store.CreateGroup(Group{Name: "g1", DNSName: "t.example.com", SwitchBytes: 180 * GiB, ShutdownBytes: 189 * GiB, DNSTTL: 60}); err != nil {
 		t.Fatal(err)
 	}
 	n, err := store.CreateNode(Node{

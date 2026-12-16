@@ -38,9 +38,11 @@ type Group struct {
 	Name        string `json:"name"`
 	Remark      string `json:"remark"`
 
-	QuotaBytes int64 `json:"quota_bytes"` // 0 = 不限
-	PeakBps    int64 `json:"peak_bps"`    // 预估峰值字节/秒，算切换余量用
-	ProbePort  int   `json:"probe_port"`  // 探活端口
+	// SwitchBytes / ShutdownBytes 建节点时的默认额度（字节）。
+	// 分组里填的就是「以后新加的节点一开始用多少」，不是这个组的总量。
+	SwitchBytes   int64 `json:"switch_bytes"`
+	ShutdownBytes int64 `json:"shutdown_bytes"`
+	ProbePort     int   `json:"probe_port"` // 探活端口
 
 	// ProbeTarget 分组级的连通性探测目标（host:port），该组所有节点默认探这个。
 	// 填一个境内地址就能当「IP 是否被墙」的探针：被封的 IP 到境内通常双向不通。
@@ -533,8 +535,11 @@ func (s *Store) CreateGroup(g Group) (Group, error) {
 	if g.ResetDay < 1 || g.ResetDay > 28 {
 		g.ResetDay = 1
 	}
-	if g.PeakBps <= 0 {
-		g.PeakBps = 25_000_000 // 200Mbps / 8
+	if g.SwitchBytes <= 0 {
+		g.SwitchBytes = DefaultSwitchGB * gib
+	}
+	if g.ShutdownBytes <= 0 {
+		g.ShutdownBytes = DefaultShutdownGB * gib
 	}
 	s.db.Groups = append(s.db.Groups, g)
 	return g, s.save()

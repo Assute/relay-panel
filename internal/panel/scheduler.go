@@ -90,6 +90,8 @@ func (s *Scheduler) tick() {
 // 这条线存在的唯一理由是切换拦不住存量连接：旧机器上的 relay-node 不会因为
 // DNS 变了就停，用量会一路涨到商家那边掐掉为止。断电才是硬停。
 const (
+	// DefaultSwitchGB 新建节点的切换额度默认值。
+	DefaultSwitchGB = 180
 	// DefaultShutdownGB 新建节点的关机额度默认值。
 	// 切换额度没有默认——它就是从商家上限里自己减出来的那个数，
 	// 由人在节点上填（界面新建时预填 180 只是省得手打）。

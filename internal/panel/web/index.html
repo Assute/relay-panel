@@ -1267,9 +1267,13 @@ function dlgGroup(isNew, gid){
     <input id="f_name" type="text" value="${g?esc(g.name):''}" placeholder="例如：日本线路">
     <label>备注</label>
     <input id="f_remark" type="text" value="${g?esc(g.remark):''}" placeholder="可选">
-    <label>峰值带宽（Mbps）</label>
-    <input id="f_peak" type="number" value="${g?(g.peak_bps*8/1e6).toFixed(0):200}">
-    <div class="hint">只用来算切换余量：估算切换后旧节点还要跑掉多少流量。</div>
+    <label>切换额度（GB）</label>
+    <input id="f_switch" type="number" value="${g?Math.round((g.switch_bytes||0)/1073741824)||180:180}">
+    <div class="hint">在本组添加节点 / 添加服务器时的<b>默认切换额度</b>。用量到线就把域名切到下一台。</div>
+
+    <label>关机额度（GB）</label>
+    <input id="f_shutdown" type="number" value="${g?Math.round((g.shutdown_bytes||0)/1073741824)||189:189}">
+    <div class="hint">在本组添加节点 / 添加服务器时的<b>默认关机额度</b>。用量到线就 SSH 上去 <b>poweroff</b>，必须大于切换额度。</div>
     <label>探活端口</label>
     <input id="f_probe" type="number" value="${g?g.probe_port:0}">
     <div class="hint">切换前探测节点是否可达。填 0 表示不探测，只信心跳。</div>
@@ -1312,11 +1316,11 @@ async function saveGroup(id){
   const body = {
     name: $('#f_name').value.trim(),
     remark: $('#f_remark').value.trim(),
-    peak_mbps: parseInt($('#f_peak').value||'0',10),
+    switch_gb: parseInt($('#f_switch').value||'180',10),
+    shutdown_gb: parseInt($('#f_shutdown').value||'189',10),
     probe_port: parseInt($('#f_probe').value||'0',10),
     probe_target: ($('#f_probetarget')?.value||'').trim(),
     reset_day: parseInt($('#f_reset').value||'1',10),
-    quota_gb: 0,
     dns_provider: 'cloudflare',
     // Zone 不再单独填：留空让面板从域名自动推导
     dns_zone: id && S.cur ? (S.cur.dns_zone||'') : '',
@@ -1325,6 +1329,9 @@ async function saveGroup(id){
   };
   if(!body.name){ alert('分组名不能为空'); return; }
   if(!body.dns_name){ alert('域名必须填，切节点靠它'); return; }
+  if(body.shutdown_gb > 0 && body.switch_gb > 0 && body.shutdown_gb <= body.switch_gb){
+    alert('关机额度必须大于切换额度'); return;
+  }
   try{
     if(id) await api('PATCH','/api/groups/'+id,body);
     else   await api('POST','/api/groups',body);
@@ -1332,9 +1339,21 @@ async function saveGroup(id){
   }catch(e){ alert(e.message); }
 }
 
+// 分组里配的两个默认额度（GB）：新建节点、添加服务器时预填这个
+function groupQuota(gid){
+  const x = (S.groups||[]).find(x=>x.group.id===gid);
+  const g = x ? x.group : (S.cur||{});
+  const G = 1073741824;
+  return {
+    sw: g.switch_bytes ? Math.round(g.switch_bytes/G) : 180,
+    sd: g.shutdown_bytes ? Math.round(g.shutdown_bytes/G) : 189,
+  };
+}
+
 /* ---------- 节点 ---------- */
 function dlgNode(id){
   const n = id ? S.nodes.find(x=>x.node.id===id)?.node : null;
+  const dq = n ? null : groupQuota(S.cur && S.cur.id);
   modal(n?'编辑节点':'添加节点', `
     <label>名称</label>
     <input id="n_name" type="text" value="${n?esc(n.name):''}" placeholder="日本-A">
@@ -1352,12 +1371,12 @@ function dlgNode(id){
     </select>
     <div class="hint">绝大多数商家只算上传（出向）。选错了用量会差一倍。</div>
     <label>切换额度（GB）</label>
-    <input id="n_quota" type="number" value="${n?Math.round(n.quota_bytes/1073741824):180}">
+    <input id="n_quota" type="number" value="${n?Math.round(n.quota_bytes/1073741824):dq.sw}">
     <div class="hint">用量到这个数就把域名切到下一台。按商家给的上限留点余量填，比如 200G 的机器填 <b>180</b>。<br>
       切换只改 DNS，已经在跑的长连接还走在旧机器上，所以下面还有一条关机线。</div>
 
     <label>关机额度（GB）</label>
-    <input id="n_shutdown" type="number" value="${n?(n.shutdown_bytes?Math.round(n.shutdown_bytes/1073741824):''):''}" placeholder="留空 = 189">
+    <input id="n_shutdown" type="number" value="${n?(n.shutdown_bytes?Math.round(n.shutdown_bytes/1073741824):''):dq.sd}" placeholder="留空 = 189">
     <div class="hint">用量到这个数就 SSH 登上去 <b>poweroff</b>，硬停流量，防止跑过商家配额。<br>
       留空用默认 <b>189</b>，必须大于上面的切换额度。</div>
 
@@ -1577,9 +1596,10 @@ function ruleStatTable(rs){
 async function dlgServer(){
   if(!S.creds){ try{ S.creds = arr(await api('GET','/api/servers')); }catch(e){ S.creds = []; } }
   const gid = (S.cur && S.cur.id) || 0;
+  const dq = groupQuota(gid);
   modal('添加服务器（自动装节点）', `
     <label>所属分组</label>
-    <select id="s_gid">
+    <select id="s_gid" onchange="syncServerQuota()">
       ${S.groups.map(x=>`<option value="${x.group.id}" ${x.group.id===gid?'selected':''}>${esc(x.group.name)}</option>`).join('')}
     </select>
     <label>服务器 IP</label>
@@ -1597,8 +1617,13 @@ async function dlgServer(){
       目标机必须能访问面板的 Public URL。</div>
     <label>名称（可选）</label>
     <input id="s_name" type="text" placeholder="留空就用 IP">
-    <label>流量配额（GB）</label>
-    <input id="s_quota" type="number" value="200">
+    <label>切换额度（GB）</label>
+    <input id="s_quota" type="number" value="${dq.sw}">
+    <div class="hint">用量到线把域名切到下一台。默认取分组里配的值，这里可以改。</div>
+
+    <label>关机额度（GB）</label>
+    <input id="s_shutdown" type="number" value="${dq.sd}">
+    <div class="hint">用量到线 SSH 上去 <b>poweroff</b>，必须大于切换额度。</div>
     <label>计费口径</label>
     <select id="s_bill">
       <option value="tx" selected>只算出向（默认）</option>
@@ -1613,6 +1638,14 @@ async function dlgServer(){
     <button onclick="closeDlg()">取消</button>
     <button class="primary" onclick="doInstall()">开始安装</button>
   `);
+}
+
+// 换了分组就把两个额度刷成该组的默认值
+function syncServerQuota(){
+  const gid = parseInt($('#s_gid').value||'0',10);
+  const q = groupQuota(gid);
+  if($('#s_quota')) $('#s_quota').value = q.sw;
+  if($('#s_shutdown')) $('#s_shutdown').value = q.sd;
 }
 
 // 面板只留一份密码，和服务器 IP 无关，所以这里不再按 IP 找
@@ -1638,11 +1671,15 @@ async function doInstall(){
     user: ($('#s_user').value||'root').trim(),
     password: $('#s_pass').value,
     name: ($('#s_name').value||'').trim(),
-    quota_gb: parseInt($('#s_quota').value||'200',10),
+    quota_gb: parseInt($('#s_quota').value||'0',10),
+    shutdown_gb: parseInt($('#s_shutdown').value||'0',10)||0,
     bill_mode: $('#s_bill')?.value || 'tx',
     iface: ($('#s_iface').value||'eth0').trim(),
   };
   if(!body.ip){ alert('服务器 IP 必填'); return; }
+  if(body.shutdown_gb > 0 && body.quota_gb > 0 && body.shutdown_gb <= body.quota_gb){
+    alert('关机额度必须大于切换额度'); return;
+  }
   if(!body.password && !(S.creds||[]).some(x=>x.has_password)){
     alert('第一次用要填一次 SSH 密码，之后所有服务器共用它');
     return;
