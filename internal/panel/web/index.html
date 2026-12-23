@@ -1625,9 +1625,9 @@ async function dlgServer(){
     <label>SSH 用户名</label>
     <input id="s_user" type="text" value="root">
     <label>SSH 密码</label>
-    <input id="s_pass" type="password" placeholder="填一次，之后所有服务器共用">
-    <div class="hint">面板只留<b>最后填的这一个</b>密码，所有服务器共用，跟 IP 无关。<br>
-      以后哪台机器密码栏留空就行；要换密码就在这个框里重新填一次。<br>
+    <input id="s_pass" type="password" placeholder="填一次，这台以后留空即可">
+    <div class="hint"><b>每台服务器各记各的密码</b>：这里填的密码连上后会记在这台名下，以后这台留空就行。<br>
+      别的机器密码不一样也没关系，各是各的；留空且这台没记过时，先拿你上次填过的那个试。<br>
       密码只写进面板的 data.json（权限 0600），不会回传给浏览器。<br>
       目标机必须能访问面板的 Public URL。</div>
     <label>名称（可选）</label>
@@ -1663,19 +1663,25 @@ function syncServerQuota(){
   if($('#s_shutdown')) $('#s_shutdown').value = q.sd;
 }
 
-// 面板只留一份密码，和服务器 IP 无关，所以这里不再按 IP 找
+// 按 IP 看这台记过密码没有：每台服务器各存各的
 function checkServerCred(){
+  const ip = ($('#s_ip')?.value||'').trim();
   const box = $('#s_cred');
   if(!box) return;
-  const c = (S.creds||[]).find(x=>x.has_password);
-  if(!c){
-    box.innerHTML = '<span class="dim">还没记住密码，第一次要填一次</span>';
+  const c = (S.creds||[]).find(x=>x.ip===ip);
+  if(c){
+    if(c.port && $('#s_port')) $('#s_port').value = c.port;
+    if(c.user && $('#s_user')) $('#s_user').value = c.user;
+    box.innerHTML = c.has_password
+      ? `<span style="color:var(--ok)">这台已记住密码（${esc(c.user)}@${esc(c.ip)}:${c.port}），密码栏留空即可</span>`
+      : '';
     return;
   }
-  if(c.port && $('#s_port')) $('#s_port').value = c.port;
-  if(c.user && $('#s_user')) $('#s_user').value = c.user;
-  box.innerHTML = `<span style="color:var(--ok)">面板记住了 SSH 密码（${esc(c.user)}@${c.port}），`+
-    `密码栏留空就用它</span>`;
+  // 没见过这台：留空会先用最近一次填的密码试
+  const any = (S.creds||[]).filter(x=>x.has_password).sort((a,b)=>(b.used_at||0)-(a.used_at||0))[0];
+  box.innerHTML = any
+    ? `<span style="color:var(--ok)">这台还没记过，密码栏留空会先试上次填的密码（${esc(any.user)}@${esc(any.ip)}）</span>`
+    : '';
 }
 
 async function doInstall(){
@@ -1695,9 +1701,13 @@ async function doInstall(){
   if(body.shutdown_gb > 0 && body.quota_gb > 0 && body.shutdown_gb <= body.quota_gb){
     alert('关机额度必须大于切换额度'); return;
   }
-  if(!body.password && !(S.creds||[]).some(x=>x.has_password)){
-    alert('第一次用要填一次 SSH 密码，之后所有服务器共用它');
-    return;
+  if(!body.password){
+    const c = (S.creds||[]).find(x=>x.ip===body.ip);
+    const any = (S.creds||[]).some(x=>x.has_password);
+    if(!(c && c.has_password) && !any){
+      alert('第一次用要填一次 SSH 密码，之后每台服务器各自记住');
+      return;
+    }
   }
   const btn = document.querySelector('dialog .primary');
   const cancelBtn = document.querySelector('dialog .dlg-ft button');

@@ -189,10 +189,10 @@ func TestInstallScriptGuards(t *testing.T) {
 	}
 }
 
-// 只有一份密码：任何一台服务器留空都用它，不看 IP
-func TestInstallReusesUniversalPassword(t *testing.T) {
+// 密码栏留空：这台没记过就先用上次填的那个试，连上之后记到这台名下
+func TestInstallBlankPasswordReusesLast(t *testing.T) {
 	store, srv, sid := newInstallFixture(t)
-	if _, err := store.SaveCred(Cred{Port: 22, User: "root", Password: "shared-pw"}); err != nil {
+	if _, err := store.SaveCred(Cred{IP: "10.0.0.9", Port: 22, User: "root", Password: "shared-pw"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -200,15 +200,19 @@ func TestInstallReusesUniversalPassword(t *testing.T) {
 	body := `{"group_id":1,"ip":"127.0.0.1","ssh_port":1,"user":"root","password":"","name":"new","quota_gb":200}`
 	code, out := postInstall(t, srv.URL, sid, body)
 	if code != 200 {
-		t.Fatalf("应复用记住的密码，实际 HTTP %d (%v)", code, out)
+		t.Fatalf("应复用上次填的密码，实际 HTTP %d (%v)", code, out)
 	}
 	// SSH 会失败（端口 1 没人监听），但失败原因必须是连接被拒，不是「没密码」
 	if msg, _ := out["error"].(string); strings.Contains(msg, "密码") {
 		t.Fatalf("不该报缺密码，实际 %q", msg)
 	}
-	// 仍然只有一份密码，没有按 IP 多存
-	if n := len(store.Creds()); n != 1 {
-		t.Fatalf("凭据应始终只有一份，实际 %d 份", n)
+	// 新机器现在有了自己的一条（沿用同一个密码），旧机器那条还在
+	c := store.CredByIP("127.0.0.1")
+	if c == nil || c.Password != "shared-pw" {
+		t.Fatalf("新机器应各自记住这条密码: %+v", c)
+	}
+	if old := store.CredByIP("10.0.0.9"); old == nil || old.Password != "shared-pw" {
+		t.Fatalf("旧机器那条不该被顶掉: %+v", old)
 	}
 }
 
@@ -243,50 +247,94 @@ func TestEmbeddedNodeBinaries(t *testing.T) {
 	}
 }
 
-// 只留最后填的那一份密码；指纹按 IP 单独存，互不影响
-func TestCredSinglePassword(t *testing.T) {
+// 每台服务器各存各的密码：新加一台、改一台的密码，不影响别的机器
+func TestCredPerServer(t *testing.T) {
 	s, _ := newTestStore(t)
 
-	if _, err := s.SaveCred(Cred{Port: 22, User: "root", Password: "p1"}); err != nil {
+	if _, err := s.SaveCred(Cred{IP: "1.1.1.1", Port: 22, User: "root", Password: "p1"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.LastCred(); got == nil || got.Password != "p1" {
-		t.Fatalf("密码没存对: %+v", got)
-	}
-
-	// 再填一次：覆盖，不追加
-	if _, err := s.SaveCred(Cred{Port: 2202, User: "admin", Password: "p2"}); err != nil {
+	if _, err := s.SaveCred(Cred{IP: "2.2.2.2", Port: 2202, User: "admin", Password: "p2"}); err != nil {
 		t.Fatal(err)
 	}
-	got := s.LastCred()
-	if got == nil || got.Password != "p2" || got.User != "admin" || got.Port != 2202 {
-		t.Fatalf("应换成最后填的那份: %+v", got)
+	c1, c2 := s.CredByIP("1.1.1.1"), s.CredByIP("2.2.2.2")
+	if c1 == nil || c1.Password != "p1" || c2 == nil || c2.Password != "p2" {
+		t.Fatalf("两台应各是各的密码: %+v / %+v", c1, c2)
 	}
-	if n := len(s.Creds()); n != 1 {
-		t.Fatalf("只该有一份密码，实际 %d 份", n)
+	if n := len(s.Creds()); n != 2 {
+		t.Fatalf("应存两条，实际 %d 条", n)
 	}
-
-	// 指纹跟密码不是一回事：按 IP 分开记
-	s.SetHostKey("1.2.3.4", "SHA256:aaa")
-	s.SetHostKey("5.6.7.8", "SHA256:bbb")
-	if fp := s.HostKeyFor("1.2.3.4"); fp != "SHA256:aaa" {
-		t.Fatalf("指纹没存对: %q", fp)
-	}
-	if fp := s.HostKeyFor("9.9.9.9"); fp != "" {
-		t.Fatalf("没连过的机器不该有指纹，实际 %q", fp)
+	// 最近用的是 2.2.2.2 那条
+	if last := s.LastCred(); last == nil || last.IP != "2.2.2.2" {
+		t.Fatalf("LastCred 应是最近写的 2.2.2.2: %+v", last)
 	}
 
-	// 忘掉密码
-	if err := s.ForgetCred(); err != nil {
+	// 给 1.1.1.1 补指纹，密码不动；空指纹不覆盖旧的
+	s.SaveCred(Cred{IP: "1.1.1.1", Port: 22, User: "root", Password: "p1", HostKey: "SHA256:aaa"})
+	s.SaveCred(Cred{IP: "1.1.1.1", Port: 22, User: "root", Password: "p1"})
+	if got := s.CredByIP("1.1.1.1"); got.HostKey != "SHA256:aaa" || got.ID != c1.ID {
+		t.Fatalf("同 IP 应原地更新并保留指纹: %+v", got)
+	}
+
+	// 只改 2.2.2.2 的密码，1.1.1.1 不受影响
+	s.SaveCred(Cred{IP: "2.2.2.2", Port: 2202, User: "admin", Password: "p2-new"})
+	if got := s.CredByIP("1.1.1.1"); got.Password != "p1" {
+		t.Fatalf("改别的机器密码不该动 1.1.1.1: %+v", got)
+	}
+	if got := s.CredByIP("2.2.2.2"); got.Password != "p2-new" || got.ID != c2.ID {
+		t.Fatalf("2.2.2.2 密码应更新: %+v", got)
+	}
+
+	// 忘掉某台
+	if err := s.DeleteCred(c1.ID); err != nil {
 		t.Fatal(err)
 	}
-	if c := s.LastCred(); c != nil {
-		t.Fatalf("忘掉之后不该还有密码: %+v", c)
+	if s.CredByIP("1.1.1.1") != nil || s.CredByIP("2.2.2.2") == nil {
+		t.Fatalf("只该忘掉 1.1.1.1")
 	}
 }
 
-// 旧数据迁移：一堆按 IP 的凭据 → 一份密码 + 指纹表
-func TestMigrateLegacyCreds(t *testing.T) {
+// 单密码时代的数据（一份全局密码 + host_keys）迁回按台存
+func TestMigrateSinglePasswordCreds(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data.json")
+	legacy := `{
+  "seq": 10,
+  "creds": [{"id": 9, "port": 2202, "user": "admin", "password": "shared-pw", "used_at": 200}],
+  "host_keys": {"1.1.1.1": "SHA256:one", "2.2.2.2": "SHA256:two"},
+  "nodes": [{"name": "a", "ip": "1.1.1.1"}, {"name": "b", "ip": "3.3.3.3"}]
+}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(s.Creds()); n != 3 {
+		t.Fatalf("应展开成三条（1.1.1.1 / 2.2.2.2 / 3.3.3.3），实际 %d: %+v", n, s.Creds())
+	}
+	c1 := s.CredByIP("1.1.1.1")
+	if c1 == nil || c1.Password != "shared-pw" || c1.HostKey != "SHA256:one" || c1.Name != "a" || c1.Port != 2202 {
+		t.Fatalf("1.1.1.1 迁移不对: %+v", c1)
+	}
+	c2 := s.CredByIP("2.2.2.2")
+	if c2 == nil || c2.Password != "shared-pw" || c2.HostKey != "SHA256:two" {
+		t.Fatalf("2.2.2.2 迁移不对: %+v", c2)
+	}
+	c3 := s.CredByIP("3.3.3.3")
+	if c3 == nil || c3.Password != "shared-pw" || c3.HostKey != "" || c3.Name != "b" {
+		t.Fatalf("3.3.3.3 迁移不对: %+v", c3)
+	}
+	// 迁移后落盘不再带 host_keys
+	raw, _ := os.ReadFile(path)
+	if strings.Contains(string(raw), "host_keys") {
+		t.Fatal("迁移后 data.json 不该还留着 host_keys")
+	}
+}
+
+// 本来就是按台存的数据原样不动
+func TestOldPerServerCredsUntouched(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "data.json")
 	legacy := `{
@@ -303,18 +351,14 @@ func TestMigrateLegacyCreds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := s.LastCred(); c == nil || c.Password != "new-pw" {
-		t.Fatalf("应保留最近用过的那份密码，实际 %+v", c)
+	if n := len(s.Creds()); n != 2 {
+		t.Fatalf("应保持两条，实际 %d", n)
 	}
-	if n := len(s.Creds()); n != 1 {
-		t.Fatalf("迁移后只该留一份，实际 %d 份", n)
+	if c := s.CredByIP("1.1.1.1"); c == nil || c.Password != "old-pw" || c.HostKey != "SHA256:one" {
+		t.Fatalf("1.1.1.1 不该被改: %+v", c)
 	}
-	// 指纹两台都要留住，否则第一次更新会卡在指纹校验
-	if fp := s.HostKeyFor("1.1.1.1"); fp != "SHA256:one" {
-		t.Fatalf("旧指纹 1.1.1.1 丢了: %q", fp)
-	}
-	if fp := s.HostKeyFor("2.2.2.2"); fp != "SHA256:two" {
-		t.Fatalf("旧指纹 2.2.2.2 丢了: %q", fp)
+	if c := s.CredByIP("2.2.2.2"); c == nil || c.Password != "new-pw" || c.HostKey != "SHA256:two" {
+		t.Fatalf("2.2.2.2 不该被改: %+v", c)
 	}
 }
 
@@ -400,17 +444,20 @@ func TestInstallSSHFailureIsGraceful(t *testing.T) {
 		t.Fatal("节点应该有 token，手动安装要用")
 	}
 
-	// 密码记住了：下次任何一台机器密码都可以留空
-	c := store.LastCred()
+	// 密码记在这台名下：下次这台密码可以留空重试
+	c := store.CredByIP("127.0.0.1")
 	if c == nil || c.Password != "pw" {
-		t.Fatalf("失败也要记住密码，方便重试: %+v", c)
+		t.Fatalf("失败也要记住这台的密码，方便重试: %+v", c)
+	}
+	if nodes[0].CredID != c.ID {
+		t.Fatalf("节点应钉上凭据主键: cred_id=%d want %d", nodes[0].CredID, c.ID)
 	}
 }
 
 // 列表接口不能把密码吐给前端
 func TestListServersHidesPassword(t *testing.T) {
 	store, srv, sid := newInstallFixture(t)
-	if _, err := store.SaveCred(Cred{Port: 22, User: "root", Password: "secret"}); err != nil {
+	if _, err := store.SaveCred(Cred{IP: "1.2.3.4", Port: 22, User: "root", Password: "secret"}); err != nil {
 		t.Fatal(err)
 	}
 	req, _ := http.NewRequest("GET", srv.URL+"/api/servers", nil)
@@ -435,36 +482,48 @@ func TestListServersHidesPassword(t *testing.T) {
 	}
 }
 
-// sshTargetFor：密码与 IP 无关，指纹按 IP 取
-func TestSSHTargetFor(t *testing.T) {
+// pickCredFrom：按 CredID → IP → 上次填的 回退；sshTargetFor 带上这台的指纹
+func TestPickCredAndTargetFor(t *testing.T) {
 	s, _ := newTestStore(t)
 
-	if _, ok := sshTargetFor(s, "10.0.0.1"); ok {
-		t.Fatal("没密码时不该组出登录目标")
+	if c := pickCredFrom(s, &Node{IP: "10.0.0.1"}); c != nil {
+		t.Fatalf("没凭据时应返回 nil，实际 %+v", c)
 	}
 
-	if _, err := s.SaveCred(Cred{Port: 2222, User: "ubuntu", Password: "pw"}); err != nil {
-		t.Fatal(err)
-	}
-	s.SetHostKey("10.0.0.1", "SHA256:aaa")
+	// 两台机器，密码各不相同
+	a, _ := s.SaveCred(Cred{IP: "10.0.0.1", Port: 22, User: "root", Password: "pw-a", HostKey: "SHA256:aaa"})
+	s.SaveCred(Cred{IP: "10.0.0.2", Port: 2202, User: "ubuntu", Password: "pw-b", HostKey: "SHA256:bbb"})
 
-	tgt, ok := sshTargetFor(s, "10.0.0.1")
-	if !ok {
-		t.Fatal("有密码就应该能登录")
+	// 1) 按 CredID：节点 IP 已经变成 10.0.0.99，仍能找到自己那条
+	n := &Node{ID: 1, IP: "10.0.0.99", CredID: a.ID}
+	c := pickCredFrom(s, n)
+	if c == nil || c.Password != "pw-a" {
+		t.Fatalf("应按 CredID 命中 pw-a: %+v", c)
 	}
-	if tgt.User != "ubuntu" || tgt.Port != 2222 || tgt.Pass != "pw" {
-		t.Fatalf("用户/端口/密码不对: %+v", tgt)
-	}
-	if tgt.HostKey != "SHA256:aaa" {
-		t.Fatalf("应带上这台的指纹，实际 %q", tgt.HostKey)
+	tgt := sshTargetFor(c, n.IP)
+	if tgt.Pass != "pw-a" || tgt.HostKey != "" {
+		t.Fatalf("换过 IP 的节点：密码照旧、指纹不能拿别台的: %+v", tgt)
 	}
 
-	// 换一台没连过的机器：同一个密码，指纹为空（首次连接）
-	tgt2, ok := sshTargetFor(s, "10.0.0.9")
-	if !ok || tgt2.Pass != "pw" {
-		t.Fatalf("任何机器都该用同一份密码: %+v", tgt2)
+	// 2) 按 IP：没记 CredID 的老节点
+	n = &Node{ID: 2, IP: "10.0.0.2"}
+	c = pickCredFrom(s, n)
+	if c == nil || c.Password != "pw-b" {
+		t.Fatalf("应按 IP 命中 pw-b: %+v", c)
 	}
-	if tgt2.HostKey != "" {
-		t.Fatalf("从没连过的机器不该有指纹，实际 %q", tgt2.HostKey)
+	tgt = sshTargetFor(c, n.IP)
+	if tgt.User != "ubuntu" || tgt.Port != 2202 || tgt.Pass != "pw-b" || tgt.HostKey != "SHA256:bbb" {
+		t.Fatalf("登录参数不对: %+v", tgt)
+	}
+
+	// 3) 都没记过：回退到最近填的（10.0.0.2 那条），指纹不能带上它的
+	n = &Node{ID: 3, IP: "10.0.0.9"}
+	c = pickCredFrom(s, n)
+	if c == nil || c.Password != "pw-b" {
+		t.Fatalf("应回退到最近填的 pw-b: %+v", c)
+	}
+	tgt = sshTargetFor(c, n.IP)
+	if tgt.Pass != "pw-b" || tgt.HostKey != "" {
+		t.Fatalf("回退借来的密码不能连带别台的指纹: %+v", tgt)
 	}
 }

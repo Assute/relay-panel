@@ -410,16 +410,16 @@ func (s *Scheduler) poweroff(n *Node, g *Group, lim int64) {
 			"节点 "+n.Name+" 到关机额度但没有 IP，无法登录关机，请手动处理")
 		return
 	}
-	target, ok := sshTargetFor(s.store, n.IP)
-	if !ok {
+	cred := pickCredFrom(s.store, n)
+	if cred == nil || cred.Password == "" {
 		// 没有密码就只能报警。标记留着，避免每 30 秒报同一条。
-		log.Printf("group %d: node %d (%s) 到关机额度，但面板里没有 SSH 密码", g.ID, n.ID, n.Name)
+		log.Printf("group %d: node %d (%s) 到关机额度，但没有 SSH 凭据", g.ID, n.ID, n.Name)
 		s.store.Alert(g.ID, n.ID, "error",
 			"节点 "+n.Name+" 用量 "+humanBytes(n.UsedBytes)+" 已达关机额度 "+
-				humanBytes(lim)+"，但面板里没有 SSH 密码，无法关机。请手动处理，或清零本周期后点恢复")
+				humanBytes(lim)+"，但面板没有这台的 SSH 密码，无法关机。请手动处理，或清零本周期后点恢复")
 		return
 	}
-	out, fp, err := runPoweroff(target, 30*time.Second)
+	out, fp, err := runPoweroff(sshTargetFor(cred, n.IP), 30*time.Second)
 	if err != nil {
 		log.Printf("group %d: node %d (%s) 关机失败: %v\n%s", g.ID, n.ID, n.Name, err, out)
 		s.store.Alert(g.ID, n.ID, "error",
@@ -427,8 +427,13 @@ func (s *Scheduler) poweroff(n *Node, g *Group, lim int64) {
 				"。已停止自动重试，确认机器状态后点「恢复」再试")
 		return
 	}
-	// 指纹变了多半是重装过，顺手更新，下次关机不会卡在指纹校验
-	s.store.SetHostKey(n.IP, fp)
+	// 连上了就把这台的密码/指纹记到自己名下（指纹变了多半是重装过）
+	if saved, e := s.store.SaveCred(Cred{
+		Name: n.Name, IP: n.IP, Port: cred.Port, User: cred.User,
+		Password: cred.Password, HostKey: fp,
+	}); e == nil && saved.ID > 0 && n.CredID != saved.ID {
+		s.store.SetNodeCredID(n.ID, saved.ID)
+	}
 	log.Printf("group %d: node %d (%s) 用量 %s 到关机额度，已关机",
 		g.ID, n.ID, n.Name, humanBytes(n.UsedBytes))
 	s.store.Alert(g.ID, n.ID, "error",

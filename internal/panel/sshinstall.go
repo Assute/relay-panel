@@ -55,16 +55,26 @@ func dialSSH(t sshTarget) (*ssh.Client, string, error) {
 	return client, fp, nil
 }
 
-// sshTargetFor 组出登录某台服务器要用的东西。
+// pickCredFrom 找这台机器该用哪份 SSH 凭据。三级回退：
 //
-// 密码是面板里唯一记住的那份（最后填的那个），跟服务器 IP 无关——
-// 自用机器都是同一个 root 密码，按 IP 记反而换台机器就找不到。
-// 主机指纹按 IP 单独查：它防的是「连到的不是原来那台」，跟密码不是一回事。
-func sshTargetFor(st *Store, ip string) (sshTarget, bool) {
-	c := st.LastCred()
-	if c == nil || c.Password == "" {
-		return sshTarget{}, false
+//  1. 节点上记的 CredID —— 最准，换了 IP 也能找回自己那一条
+//  2. 当前 IP —— 没记 CredID 的老节点，IP 没变就靠这个
+//  3. 最近用过的那份密码 —— 还没单独记过的机器，先拿最后填的试
+//
+// 每台服务器连上之后都会在自己的记录里存一份密码，所以第 3 步只会在
+// 「刚加进来、还没成功过」的机器上用到。
+func pickCredFrom(st *Store, n *Node) *Cred {
+	if c := st.CredByID(n.CredID); c != nil && c.Password != "" {
+		return c
 	}
+	if c := st.CredByIP(n.IP); c != nil && c.Password != "" {
+		return c
+	}
+	return st.LastCred()
+}
+
+// sshTargetFor 用选中的凭据组出登录这台服务器的参数。
+func sshTargetFor(c *Cred, ip string) sshTarget {
 	port := c.Port
 	if port <= 0 {
 		port = 22
@@ -73,10 +83,13 @@ func sshTargetFor(st *Store, ip string) (sshTarget, bool) {
 	if user == "" {
 		user = "root"
 	}
-	return sshTarget{
-		Host: ip, Port: port, User: user,
-		Pass: c.Password, HostKey: st.HostKeyFor(ip),
-	}, true
+	t := sshTarget{Host: ip, Port: port, User: user, Pass: c.Password}
+	// 指纹只认这台自己的：第 3 步借来的是别台的密码，
+	// 拿别台的指纹来校验这台就永远对不上
+	if c.IP == ip {
+		t.HostKey = c.HostKey
+	}
+	return t
 }
 
 // runInstallScript 登录目标机，把安装脚本从标准输入喂给 bash。
