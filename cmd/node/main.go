@@ -44,6 +44,10 @@ func main() {
 	}
 
 	fwd := node.NewForwarder()
+	// 每条规则的累计量也要落盘：节点更新 / 重启很频繁，
+	// 内存里的数一重启就归零，「总量」就没意义了
+	fwd.SetStatePath(cnf.StateDir + "/rules.state")
+	fwd.Restore()
 	ag := node.NewAgent(cnf, meter, fwd)
 
 	// 优雅退出：先落盘累计量，避免重启丢账
@@ -53,12 +57,14 @@ func main() {
 		<-sig
 		log.Printf("收到退出信号，保存状态")
 		_ = meter.Persist()
+		_ = fwd.Persist()
 		os.Exit(0)
 	}()
 
 	log.Printf("节点启动，面板: %s", cnf.Panel)
 	code := ag.Run()
 	_ = meter.Persist()
+	_ = fwd.Persist()
 	if code != 0 {
 		os.Exit(code)
 	}

@@ -878,7 +878,11 @@ type RuleStat struct {
 	Target string `json:"target"`
 	RxBps  int64  `json:"rx_bps"`
 	TxBps  int64  `json:"tx_bps"`
-	Conns  int64  `json:"conns"`
+	// RxTotal / TxTotal 这条规则自开始转发以来的累计字节。
+	// 和速率一样只在内存里流转，不写 data.json——写完下次上报就覆盖了。
+	RxTotal int64 `json:"rx_total"`
+	TxTotal int64 `json:"tx_total"`
+	Conns   int64 `json:"conns"`
 }
 
 type Metrics struct {

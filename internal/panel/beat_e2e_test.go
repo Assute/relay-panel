@@ -291,3 +291,47 @@ func TestBeatOverHTTP(t *testing.T) {
 	beat(12*MiB, "重装后 +12MiB")
 	check(12*MiB, "重装后 +12MiB")
 }
+
+// 节点上报的每条规则累计量要收进节点内存里的 RuleStats，供展开子表显示
+func TestStatsCarriesRuleTotals(t *testing.T) {
+	dir := t.TempDir()
+	cnf := DefaultConfig()
+	cnf.DB = filepath.Join(dir, "data.json")
+	cnf.Path = filepath.Join(dir, "config.json")
+	store, err := OpenStore(cnf.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateGroup(Group{Name: "g1", DNSName: "t.example.com", DNSTTL: 60}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := store.CreateNode(Node{GroupID: 1, Name: "n1", Token: "tok-totals"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := NewAPI(store, cnf, NewSessionStore(), NewManagedDNS(cnf), NewScheduler(store, NewManagedDNS(cnf), cnf))
+	srv := httptest.NewServer(api.Routes())
+	defer srv.Close()
+
+	body := `{"key":"tok-totals","fingerprint":"fp","iface":"ens5","rx_bps":10,"tx_bps":20,` +
+		`"rules":[{"port":23100,"target":"1.2.3.4:5","rx_bps":1,"tx_bps":2,"rx_total":123456789,"tx_total":987654321,"conns":3}]}`
+	resp, err := http.Post(srv.URL+"/agent/stats", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("stats HTTP %d", resp.StatusCode)
+	}
+	got := store.Node(n.ID)
+	if len(got.RuleStats) != 1 {
+		t.Fatalf("应有一条规则统计，实际 %d", len(got.RuleStats))
+	}
+	r := got.RuleStats[0]
+	if r.RxTotal != 123456789 || r.TxTotal != 987654321 {
+		t.Fatalf("累计量没传进来: rx_total=%d tx_total=%d", r.RxTotal, r.TxTotal)
+	}
+	if r.TxBps != 2 || r.Conns != 3 {
+		t.Fatalf("速率/连接数也不该丢: %+v", r)
+	}
+}

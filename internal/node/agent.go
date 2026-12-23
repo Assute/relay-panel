@@ -96,7 +96,10 @@ type ruleStat struct {
 	Target string `json:"target"`
 	RxBps  int64  `json:"rx_bps"`
 	TxBps  int64  `json:"tx_bps"`
-	Conns  int64  `json:"conns"`
+	// RxTotal / TxTotal 这条规则自开始转发以来的累计字节（落盘，重启不丢）
+	RxTotal int64 `json:"rx_total"`
+	TxTotal int64 `json:"tx_total"`
+	Conns   int64 `json:"conns"`
 }
 
 type Agent struct {
@@ -315,6 +318,9 @@ func (a *Agent) beat() error {
 	}
 
 	a.meter.Persist()
+	if err := a.fwd.Persist(); err != nil {
+		log.Printf("规则累计量落盘失败: %v", err)
+	}
 	return nil
 }
 
@@ -379,7 +385,9 @@ func (a *Agent) ruleStats() []ruleStat {
 		a.rulePrev[st.Port] = [2]int64{st.Rx, st.Tx}
 		out = append(out, ruleStat{
 			Port: st.Port, Target: st.Target,
-			RxBps: rxBps, TxBps: txBps, Conns: st.Conns,
+			RxBps: rxBps, TxBps: txBps,
+			RxTotal: st.Rx, TxTotal: st.Tx,
+			Conns: st.Conns,
 		})
 	}
 	// 规则被删了就把它的旧记录一并清掉

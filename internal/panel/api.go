@@ -1400,7 +1400,10 @@ type agentRuleStat struct {
 	Target string `json:"target"`
 	RxBps  int64  `json:"rx_bps"`
 	TxBps  int64  `json:"tx_bps"`
-	Conns  int64  `json:"conns"`
+	// 累计字节（老节点不报，反序列化就是 0）
+	RxTotal int64 `json:"rx_total"`
+	TxTotal int64 `json:"tx_total"`
+	Conns   int64 `json:"conns"`
 }
 
 // agentStats 每两秒收一次节点的实时速率和负载。
@@ -1421,7 +1424,9 @@ func (a *API) agentStats(w http.ResponseWriter, r *http.Request) {
 	for _, rs := range in.Rules {
 		rules = append(rules, RuleStat{
 			Port: rs.Port, Target: rs.Target,
-			RxBps: rs.RxBps, TxBps: rs.TxBps, Conns: rs.Conns,
+			RxBps: rs.RxBps, TxBps: rs.TxBps,
+			RxTotal: rs.RxTotal, TxTotal: rs.TxTotal,
+			Conns: rs.Conns,
 		})
 	}
 	becameBad, recovered := a.store.UpdateMetrics(nodeID, Metrics{

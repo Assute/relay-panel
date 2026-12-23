@@ -950,7 +950,7 @@ function viewNodes(){
         <tr class="subrow" data-sub="${n.id}" style="${open?'':'display:none'}">
           <td colspan="11" style="padding:0;border-top:none">
             <div style="padding:10px 14px 12px;background:var(--hover)">
-              <div class="dim sm" style="margin-bottom:8px">这台机器上每条规则的实时速率（出向 = 商家计费方向）</div>
+              <div class="dim sm" style="margin-bottom:8px">这台机器上每条规则的实时速率和累计总量（出向 = 商家计费方向）</div>
               <div id="sub-body-${n.id}">${ruleStatTable(rs)}</div>
             </div>
           </td>
@@ -1566,13 +1566,19 @@ function ruleStatTable(rs){
 
   const total = sorted.reduce((a,x)=>a+(x.tx_bps||0),0);
 
+  // 累计总量：节点端按规则分别记账，落盘在 /var/lib/relay/rules.state，
+  // 重启 / 更新都不丢（老节点不上报就是空，显示 —）
+  const hasTotals = sorted.some(x=>x.tx_total || x.rx_total);
+
   return `<table style="width:100%"><thead><tr>
-      <th style="width:150px">规则</th>
-      <th style="width:80px">端口</th>
-      <th style="width:300px">转发目标</th>
-      <th style="width:120px" title="上游返回给客户端的数据，也就是用户下载">用户下载</th>
-      <th style="width:120px" title="客户端发给上游的数据，也就是用户上传">用户上传</th>
-      <th style="width:74px">连接</th>
+      <th style="width:140px">规则</th>
+      <th style="width:76px">端口</th>
+      <th style="width:240px">转发目标</th>
+      <th style="width:110px" title="上游返回给客户端的数据，也就是用户下载">用户下载</th>
+      <th style="width:110px" title="客户端发给上游的数据，也就是用户上传">用户上传</th>
+      <th style="width:110px" title="这条规则开始转发以来的累计下载量（落盘，重启不丢）">下载总量</th>
+      <th style="width:110px" title="这条规则开始转发以来的累计上传量（落盘，重启不丢）">上传总量</th>
+      <th style="width:64px">连接</th>
       <th>占比</th>
     </tr></thead><tbody>
     ${sorted.map(r=>{
@@ -1584,19 +1590,20 @@ function ruleStatTable(rs){
         <td class="mono sm">${esc(r.target||'—')}</td>
         <td class="rate">${rate(r.tx_bps||0)}</td>
         <td class="sm">${rate(r.rx_bps||0)}</td>
+        <td class="sm">${hasTotals ? gb(r.tx_total||0) : '<span class="dim">—</span>'}</td>
+        <td class="sm">${hasTotals ? gb(r.rx_total||0) : '<span class="dim">—</span>'}</td>
         <td class="sm dim">${r.conns||0}</td>
         <td><div style="display:flex;align-items:center;gap:8px">
-          <div class="bar" style="flex:1;min-width:60px"><i style="width:${pctv}%"></i></div>
+          <div class="bar" style="flex:1;min-width:50px"><i style="width:${pctv}%"></i></div>
           <span class="dim sm" style="width:36px;text-align:right">${pctv}%</span>
         </div></td>
       </tr>`;
     }).join('')}
     </tbody></table>
     <div class="hint" style="margin-top:8px">
-      这两列是<b>用户方向</b>的转发量。上面那行「上行/下行」是<b>网卡口径</b>——
-      一个字节进节点、出节点各计一次，
-      所以网卡上行≈网卡下行≈用户下载+用户上传，
-      两者本来就不该相等。
+      前两列是<b>用户方向</b>的实时速率（bps），后两列是这条规则的<b>累计总量</b>（字节，节点端落盘，重启/更新不丢）。<br>
+      上面那行「上行/下行」是<b>网卡口径</b>——一个字节进节点、出节点各计一次，
+      所以网卡上行≈网卡下行≈用户下载+用户上传，两者本来就不该相等。
     </div>`;
 }
 

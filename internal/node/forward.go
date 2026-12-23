@@ -7,11 +7,13 @@
 package node
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"sync"
@@ -51,6 +53,67 @@ type Forwarder struct {
 	mu  sync.Mutex
 	m   map[int]*fwd // port -> fwd
 	acc atomic.Int64 // 累计转发字节（跨规则重启也单调）
+
+	// statePath 每条规则累计量的落盘文件；空 = 不落盘
+	statePath string
+	// saved 上次落盘读回来的累计量，新建 listener 时接着用
+	saved map[int]ruleTotal
+}
+
+// ruleTotal 一条规则两个方向的累计（字节），落盘用
+type ruleTotal struct {
+	Rx int64 `json:"rx"`
+	Tx int64 `json:"tx"`
+}
+
+// SetStatePath 指定各规则累计量的落盘文件
+func (f *Forwarder) SetStatePath(p string) {
+	f.mu.Lock()
+	f.statePath = p
+	f.mu.Unlock()
+}
+
+// Restore 读回上次落盘的各规则累计量，下一次 Sync 建 listener 时接上。
+// 读不到或解析失败就当没有：从 0 开始，比起不来强。
+func (f *Forwarder) Restore() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.statePath == "" {
+		return
+	}
+	b, err := os.ReadFile(f.statePath)
+	if err != nil {
+		return
+	}
+	var saved map[int]ruleTotal
+	if json.Unmarshal(b, &saved) != nil || len(saved) == 0 {
+		return
+	}
+	f.saved = saved
+}
+
+// Persist 把还在转发的每条规则的累计收发量写到磁盘。
+// 只写当前在转发的端口：规则删了就不再出现，下次加载从 0 开始。
+func (f *Forwarder) Persist() error {
+	f.mu.Lock()
+	path := f.statePath
+	out := make(map[int]ruleTotal, len(f.m))
+	for port, v := range f.m {
+		out[port] = ruleTotal{Rx: v.rx.Load(), Tx: v.tx.Load()}
+	}
+	f.mu.Unlock()
+	if path == "" {
+		return nil
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func NewForwarder() *Forwarder {
@@ -98,6 +161,12 @@ func (f *Forwarder) Sync(rules []Rule) error {
 			return fmt.Errorf("监听 :%d 失败: %w", port, err)
 		}
 		cur := &fwd{port: port, ln: ln}
+		// 上次留下的累计接着算：节点重启 / 更新不把它清零
+		if t, ok := f.saved[port]; ok {
+			cur.rx.Store(t.Rx)
+			cur.tx.Store(t.Tx)
+			delete(f.saved, port)
+		}
 		cur.setTarget(tgt)
 		f.m[port] = cur
 		go f.serve(cur)
