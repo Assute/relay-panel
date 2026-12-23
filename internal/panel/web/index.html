@@ -897,6 +897,7 @@ function viewNodes(){
     <div class="toolbar" id="nodebatchbar" style="display:none;background:var(--accsoft)">
       <span class="sm">已选 <b id="nodeselcnt">0</b> 台</span>
       <button onclick="batchUpdateNodes()">${I.sync} 更新选中</button>
+      <button onclick="batchNodePassword()">批量改密码</button>
       <div class="sp"></div>
     </div>
     <div class="bd flush">
@@ -1756,6 +1757,47 @@ async function updateNodes(ids){
 }
 
 function batchUpdateNodes(){ updateNodes([...S.sel]); }
+
+// 勾选多台后批量改 SSH 密码：每台各存各的，这里一次改成同一个密码
+function batchNodePassword(){
+  const ids = [...S.sel];
+  if(!ids.length){ alert('先勾选要改密码的节点'); return; }
+  const names = S.nodes.filter(x=>S.sel.has(x.node.id)).map(x=>x.node.name);
+  modal(`批量修改 SSH 密码（${ids.length} 台）`, `
+    <p class="hint" style="margin-top:0">把选中的服务器密码都改成下面这个：<br>
+      ${esc(names.join('、'))}</p>
+    <label>新的 SSH 密码</label>
+    <input id="bp_pass" type="password" placeholder="输入新密码" autocomplete="off">
+    <div class="hint">只改面板里存的密码，每台仍是各一条记录（用户名、端口、指纹不动），不会立刻去连服务器。<br>
+      改完想确认能不能登，点「更新选中」试一遍。</div>
+  `, `
+    <button onclick="closeDlg()">取消</button>
+    <button class="primary" onclick="doBatchPassword()">确定修改</button>
+  `);
+  setTimeout(()=>{ const el=$('#bp_pass'); if(el) el.focus(); }, 60);
+}
+
+async function doBatchPassword(){
+  const ids = [...S.sel];
+  const pass = ($('#bp_pass')?.value)||'';
+  if(!ids.length){ alert('没选中节点'); return; }
+  if(!pass){ alert('密码不能为空'); return; }
+  const btn = document.querySelector('dialog .primary');
+  if(btn){ btn.disabled = true; btn.textContent = '修改中…'; }
+  try{
+    const r = await api('POST','/api/nodes/password', {ids, password: pass});
+    closeDlg();
+    S.sel.clear();
+    await reload(); render();
+    let msg = `已改 ${r.updated||0} 台的 SSH 密码`;
+    const sk = r.skipped || [];
+    if(sk.length){ msg += `，跳过 ${sk.length} 台：` + sk.join('；'); }
+    toast(msg);
+  }catch(e){
+    if(btn){ btn.disabled = false; btn.textContent = '确定修改'; }
+    alert(e.message);
+  }
+}
 
 function showUpdateResult(r){
   const ok = r.ok||0, bad = r.failed||0;

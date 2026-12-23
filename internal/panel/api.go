@@ -89,6 +89,7 @@ func (a *API) Routes() http.Handler {
 	mux.Handle("POST /api/nodes/{id}/cmd", a.auth(http.HandlerFunc(a.nodeCmd)))
 	mux.Handle("POST /api/nodes/{id}/recover", a.auth(http.HandlerFunc(a.recoverNode)))
 	mux.Handle("POST /api/nodes/update", a.auth(http.HandlerFunc(a.updateNodes)))
+	mux.Handle("POST /api/nodes/password", a.auth(http.HandlerFunc(a.batchNodePassword)))
 	mux.Handle("GET /api/servers", a.auth(http.HandlerFunc(a.listServers)))
 	mux.Handle("POST /api/servers/install", a.auth(http.HandlerFunc(a.installServer)))
 	mux.Handle("DELETE /api/servers/{id}", a.auth(http.HandlerFunc(a.deleteServer)))
@@ -869,6 +870,76 @@ func (a *API) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	a.kick() // token 变了，让调度器重新试一次
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// batchNodePassword 给选中的节点批量改 SSH 密码。
+//
+// 每台各存各的凭据：已经有记录的就改密码（用户名、端口、指纹都不动），
+// 还没有记录的按节点 IP 建一条（root/22）。只改面板里存的，不去连服务器验证——
+// 要验改完点「更新选中」即可。
+func (a *API) batchNodePassword(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		IDs      []int64 `json:"ids"`
+		Password string  `json:"password"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	if len(in.IDs) == 0 {
+		writeJSON(w, 400, map[string]string{"error": "没选中节点"})
+		return
+	}
+	if len(in.IDs) > 200 {
+		writeJSON(w, 400, map[string]string{"error": "一次最多改 200 台"})
+		return
+	}
+	if in.Password == "" {
+		writeJSON(w, 400, map[string]string{"error": "密码不能为空"})
+		return
+	}
+
+	updated := 0
+	skipped := []string{}
+	for _, id := range in.IDs {
+		n := a.store.Node(id)
+		if n == nil {
+			continue
+		}
+		var c *Cred
+		if n.CredID > 0 {
+			c = a.store.CredByID(n.CredID)
+		}
+		if c == nil && n.IP != "" {
+			c = a.store.CredByIP(n.IP)
+		}
+		nc := Cred{Name: n.Name, IP: n.IP, Port: 22, User: "root"}
+		if c != nil {
+			nc = *c // 用户、端口、指纹、原 IP 都沿用
+			nc.Name = n.Name
+			if nc.Port <= 0 {
+				nc.Port = 22
+			}
+			if nc.User == "" {
+				nc.User = "root"
+			}
+		} else if n.IP == "" {
+			skipped = append(skipped, n.Name+"：没有 IP")
+			continue
+		}
+		nc.Password = in.Password
+		saved, err := a.store.SaveCred(nc)
+		if err != nil {
+			skipped = append(skipped, n.Name+"："+err.Error())
+			continue
+		}
+		a.store.SetNodeCredID(n.ID, saved.ID)
+		updated++
+	}
+	if updated > 0 {
+		log.Printf("批量修改 SSH 密码：%d 台", updated)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "updated": updated, "skipped": skipped})
 }
 
 // updateNodes 一键更新节点：把面板里嵌的 node 推过去重启，
