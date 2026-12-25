@@ -189,10 +189,10 @@ func TestInstallScriptGuards(t *testing.T) {
 	}
 }
 
-// 密码栏留空：这台没记过就先用上次填的那个试，连上之后记到这台名下
+// 密码栏留空：这台没记过就先用本组上次填的那个试，连上之后记到这台名下
 func TestInstallBlankPasswordReusesLast(t *testing.T) {
 	store, srv, sid := newInstallFixture(t)
-	if _, err := store.SaveCred(Cred{IP: "10.0.0.9", Port: 22, User: "root", Password: "shared-pw"}); err != nil {
+	if _, err := store.SaveCred(Cred{IP: "10.0.0.9", Port: 22, User: "root", Password: "shared-pw", GroupID: 1}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -490,12 +490,12 @@ func TestPickCredAndTargetFor(t *testing.T) {
 		t.Fatalf("没凭据时应返回 nil，实际 %+v", c)
 	}
 
-	// 两台机器，密码各不相同
-	a, _ := s.SaveCred(Cred{IP: "10.0.0.1", Port: 22, User: "root", Password: "pw-a", HostKey: "SHA256:aaa"})
-	s.SaveCred(Cred{IP: "10.0.0.2", Port: 2202, User: "ubuntu", Password: "pw-b", HostKey: "SHA256:bbb"})
+	// 两台机器（同组），密码各不相同
+	a, _ := s.SaveCred(Cred{IP: "10.0.0.1", Port: 22, User: "root", Password: "pw-a", HostKey: "SHA256:aaa", GroupID: 1})
+	s.SaveCred(Cred{IP: "10.0.0.2", Port: 2202, User: "ubuntu", Password: "pw-b", HostKey: "SHA256:bbb", GroupID: 1})
 
 	// 1) 按 CredID：节点 IP 已经变成 10.0.0.99，仍能找到自己那条
-	n := &Node{ID: 1, IP: "10.0.0.99", CredID: a.ID}
+	n := &Node{ID: 1, IP: "10.0.0.99", CredID: a.ID, GroupID: 1}
 	c := pickCredFrom(s, n)
 	if c == nil || c.Password != "pw-a" {
 		t.Fatalf("应按 CredID 命中 pw-a: %+v", c)
@@ -506,7 +506,7 @@ func TestPickCredAndTargetFor(t *testing.T) {
 	}
 
 	// 2) 按 IP：没记 CredID 的老节点
-	n = &Node{ID: 2, IP: "10.0.0.2"}
+	n = &Node{ID: 2, IP: "10.0.0.2", GroupID: 1}
 	c = pickCredFrom(s, n)
 	if c == nil || c.Password != "pw-b" {
 		t.Fatalf("应按 IP 命中 pw-b: %+v", c)
@@ -516,14 +516,20 @@ func TestPickCredAndTargetFor(t *testing.T) {
 		t.Fatalf("登录参数不对: %+v", tgt)
 	}
 
-	// 3) 都没记过：回退到最近填的（10.0.0.2 那条），指纹不能带上它的
-	n = &Node{ID: 3, IP: "10.0.0.9"}
+	// 3) 都没记过：回退到本组最近填的（10.0.0.2 那条），指纹不能带上它的
+	n = &Node{ID: 3, IP: "10.0.0.9", GroupID: 1}
 	c = pickCredFrom(s, n)
 	if c == nil || c.Password != "pw-b" {
-		t.Fatalf("应回退到最近填的 pw-b: %+v", c)
+		t.Fatalf("应回退到本组最近填的 pw-b: %+v", c)
 	}
 	tgt = sshTargetFor(c, n.IP)
 	if tgt.Pass != "pw-b" || tgt.HostKey != "" {
 		t.Fatalf("回退借来的密码不能连带别台的指纹: %+v", tgt)
+	}
+
+	// 4) 别的分组：不串用 1 组的密码，找不到就是 nil
+	n = &Node{ID: 4, IP: "10.0.0.10", GroupID: 2}
+	if c := pickCredFrom(s, n); c != nil {
+		t.Fatalf("2 组不该借用 1 组的密码: %+v", c)
 	}
 }

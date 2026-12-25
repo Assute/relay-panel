@@ -1283,6 +1283,15 @@ function dlgGroup(isNew, gid){
     <label>关机额度（GB）</label>
     <input id="f_shutdown" type="number" value="${g?Math.round((g.shutdown_bytes||0)/1073741824)||189:189}">
     <div class="hint">在本组添加节点 / 添加服务器时的<b>默认关机额度</b>。用量到线就 SSH 上去 <b>poweroff</b>，必须大于切换额度。</div>
+
+    <label>默认计费口径</label>
+    <select id="f_bill">
+      <option value="tx" ${!g||(g.bill_mode||'tx')==='tx'?'selected':''}>只算出向（默认）</option>
+      <option value="both" ${g&&g.bill_mode==='both'?'selected':''}>双向</option>
+      <option value="rx" ${g&&g.bill_mode==='rx'?'selected':''}>只算入向</option>
+    </select>
+    <div class="hint">在本组添加节点 / 添加服务器时的<b>默认计费口径</b>；单个节点里也能改。<br>
+      按商家后台对一下：绝大多数只算上传（出向）。选错了用量会差一倍。</div>
     <label>探活端口</label>
     <input id="f_probe" type="number" value="${g?g.probe_port:0}">
     <div class="hint">切换前探测节点是否可达。填 0 表示不探测，只信心跳。</div>
@@ -1327,6 +1336,7 @@ async function saveGroup(id){
     remark: $('#f_remark').value.trim(),
     switch_gb: parseInt($('#f_switch').value||'180',10),
     shutdown_gb: parseInt($('#f_shutdown').value||'189',10),
+    bill_mode: $('#f_bill')?.value || 'tx',
     probe_port: parseInt($('#f_probe').value||'0',10),
     probe_target: ($('#f_probetarget')?.value||'').trim(),
     reset_day: parseInt($('#f_reset').value||'1',10),
@@ -1356,6 +1366,7 @@ function groupQuota(gid){
   return {
     sw: g.switch_bytes ? Math.round(g.switch_bytes/G) : 180,
     sd: g.shutdown_bytes ? Math.round(g.shutdown_bytes/G) : 189,
+    bill: g.bill_mode || 'tx',
   };
 }
 
@@ -1374,11 +1385,12 @@ function dlgNode(id){
     <div class="hint">OpenVZ 老机器一般是 venet0，别填错。</div>
     <label>计费口径</label>
     <select id="n_bill">
-      <option value="tx" ${!n||n.bill_mode==='tx'?'selected':''}>只算出向（默认）</option>
-      <option value="both" ${n&&n.bill_mode==='both'?'selected':''}>双向</option>
-      <option value="rx" ${n&&n.bill_mode==='rx'?'selected':''}>只算入向</option>
+      <option value="tx" ${((n?n.bill_mode:dq.bill)||'tx')==='tx'?'selected':''}>只算出向</option>
+      <option value="both" ${(n?n.bill_mode:dq.bill)==='both'?'selected':''}>双向</option>
+      <option value="rx" ${(n?n.bill_mode:dq.bill)==='rx'?'selected':''}>只算入向</option>
     </select>
-    <div class="hint">绝大多数商家只算上传（出向）。选错了用量会差一倍。</div>
+    <div class="hint">默认跟分组里配的计费口径（现在：<b>${({tx:'只算出向',both:'双向',rx:'只算入向'})[(n?n.bill_mode:dq.bill)||'tx']}</b>）。<br>
+      按商家后台对一下：绝大多数只算上传（出向）。选错了用量会差一倍。</div>
     <label>切换额度（GB）</label>
     <input id="n_quota" type="number" value="${n?Math.round(n.quota_bytes/1073741824):dq.sw}">
     <div class="hint">用量到这个数就把域名切到下一台。按商家给的上限留点余量填，比如 200G 的机器填 <b>180</b>。<br>
@@ -1642,11 +1654,11 @@ async function dlgServer(){
     <div class="hint">用量到线 SSH 上去 <b>poweroff</b>，必须大于切换额度。</div>
     <label>计费口径</label>
     <select id="s_bill">
-      <option value="tx" selected>只算出向（默认）</option>
-      <option value="both">双向</option>
-      <option value="rx">只算入向</option>
+      <option value="tx" ${dq.bill==='tx'?'selected':''}>只算出向</option>
+      <option value="both" ${dq.bill==='both'?'selected':''}>双向</option>
+      <option value="rx" ${dq.bill==='rx'?'selected':''}>只算入向</option>
     </select>
-    <div class="hint">按商家后台对一下：绝大多数只算上传（出向）。</div>
+    <div class="hint">默认跟分组里配的计费口径。按商家后台对一下：绝大多数只算上传（出向）。</div>
     <label>网卡名</label>
     <input id="s_iface" type="text" value="eth0">
     <div class="hint">不确定就留 eth0，节点上线后会自己挑流量最大的那张。</div>
@@ -1662,6 +1674,7 @@ function syncServerQuota(){
   const q = groupQuota(gid);
   if($('#s_quota')) $('#s_quota').value = q.sw;
   if($('#s_shutdown')) $('#s_shutdown').value = q.sd;
+  if($('#s_bill')) $('#s_bill').value = q.bill;
 }
 
 // 按 IP 看这台记过密码没有：每台服务器各存各的
@@ -1678,12 +1691,16 @@ function checkServerCred(){
       : '';
     return;
   }
-  // 没见过这台：留空会先用最近一次填的密码试
-  const any = (S.creds||[]).filter(x=>x.has_password).sort((a,b)=>(b.used_at||0)-(a.used_at||0))[0];
+  // 没见过这台：留空会先用「本分组」最近填的密码试，别的组的密码不串用
+  const gid = parseInt($('#s_gid')?.value||'0',10) || gidCurrent();
+  const any = (S.creds||[]).filter(x=>x.has_password && (x.group_id||0)===gid)
+    .sort((a,b)=>(b.used_at||0)-(a.used_at||0))[0];
   box.innerHTML = any
-    ? `<span style="color:var(--ok)">这台还没记过，密码栏留空会先试上次填的密码（${esc(any.user)}@${esc(any.ip)}）</span>`
-    : '';
+    ? `<span style="color:var(--ok)">这台还没记过，密码栏留空会先试本组上次填的密码（${esc(any.user)}@${esc(any.ip)}）</span>`
+    : `<span class="dim">这个分组还没填过密码，这台要填一次</span>`;
 }
+
+function gidCurrent(){ return (S.cur && S.cur.id) || 0; }
 
 async function doInstall(){
   const body = {
@@ -1704,9 +1721,10 @@ async function doInstall(){
   }
   if(!body.password){
     const c = (S.creds||[]).find(x=>x.ip===body.ip);
-    const any = (S.creds||[]).some(x=>x.has_password);
+    // 留空只在本分组里找「上次填的」：阿里云和 AWS 的密码互不串用
+    const any = (S.creds||[]).some(x=>x.has_password && (x.group_id||0)===body.group_id);
     if(!(c && c.has_password) && !any){
-      alert('第一次用要填一次 SSH 密码，之后每台服务器各自记住');
+      alert('这个分组还没填过 SSH 密码，第一次要填一次；之后本组每台各自记住');
       return;
     }
   }

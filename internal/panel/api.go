@@ -198,9 +198,11 @@ type groupIn struct {
 	Name   string `json:"name"`
 	Remark string `json:"remark"`
 	// SwitchGB / ShutdownGB 以后新加的节点默认用这两条线
-	SwitchGB    int64 `json:"switch_gb"`
-	ShutdownGB  int64 `json:"shutdown_gb"`
-	ProbePort   int   `json:"probe_port"`
+	SwitchGB   int64 `json:"switch_gb"`
+	ShutdownGB int64 `json:"shutdown_gb"`
+	// BillMode 以后新加的节点/服务器默认的计费口径（tx/rx/both）
+	BillMode    string `json:"bill_mode"`
+	ProbePort   int    `json:"probe_port"`
 	// ProbeTarget 该组节点的连通性探测目标（host:port）
 	ProbeTarget string `json:"probe_target"`
 	DNSProvider string `json:"dns_provider"`
@@ -216,6 +218,7 @@ func (in *groupIn) toGroup() Group {
 		Remark:        in.Remark,
 		SwitchBytes:   in.SwitchGB * gib,
 		ShutdownBytes: in.ShutdownGB * gib,
+		BillMode:      strings.TrimSpace(in.BillMode),
 		ProbePort:     in.ProbePort,
 		ProbeTarget: strings.TrimSpace(in.ProbeTarget),
 		DNSProvider: in.DNSProvider,
@@ -243,6 +246,10 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 	// 两个默认额度得能配上：关机线不晚于切换线等于把切换那一步省了
 	if in.SwitchGB > 0 && in.ShutdownGB > 0 && in.ShutdownGB <= in.SwitchGB {
 		writeJSON(w, 400, map[string]string{"error": "关机额度必须大于切换额度"})
+		return
+	}
+	if in.BillMode != "" && !validBillMode(in.BillMode) {
+		writeJSON(w, 400, map[string]string{"error": "计费口径只能是 tx（出站）/ rx（入站）/ both（双向）"})
 		return
 	}
 	g, err := a.store.CreateGroup(in.toGroup())
@@ -282,6 +289,16 @@ func (a *API) patchGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	if ng.ShutdownBytes == 0 {
 		ng.ShutdownBytes = old.ShutdownBytes
+	}
+	if ng.BillMode == "" {
+		ng.BillMode = old.BillMode
+	}
+	if ng.BillMode == "" {
+		ng.BillMode = "tx"
+	}
+	if !validBillMode(ng.BillMode) {
+		writeJSON(w, 400, map[string]string{"error": "计费口径只能是 tx（出站）/ rx（入站）/ both（双向）"})
+		return
 	}
 	if ng.SwitchBytes > 0 && ng.ShutdownBytes > 0 && ng.ShutdownBytes <= ng.SwitchBytes {
 		writeJSON(w, 400, map[string]string{
@@ -387,6 +404,18 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		}
 		sd = 0
 	}
+	// 计费口径：没填就用分组里配的默认值
+	bm := strings.TrimSpace(in.BillMode)
+	if bm == "" {
+		bm = g.BillMode
+	}
+	if bm == "" {
+		bm = "tx"
+	}
+	if !validBillMode(bm) {
+		writeJSON(w, 400, map[string]string{"error": "计费口径只能是 tx（出站）/ rx（入站）/ both（双向）"})
+		return
+	}
 	// IP 可以留空：节点首次心跳时面板会从连接里识别并自动填入
 	order := 0
 	for _, n := range a.store.Nodes(gid) {
@@ -399,7 +428,7 @@ func (a *API) createNode(w http.ResponseWriter, r *http.Request) {
 		Name:              in.Name,
 		IP:                in.IP,
 		Iface:             in.Iface,
-		BillMode:          in.BillMode,
+		BillMode:          bm,
 		QuotaBytes:        sw,
 		ShutdownBytes:     sd,
 		SortOrder:         order,
@@ -913,10 +942,11 @@ func (a *API) batchNodePassword(w http.ResponseWriter, r *http.Request) {
 		if c == nil && n.IP != "" {
 			c = a.store.CredByIP(n.IP)
 		}
-		nc := Cred{Name: n.Name, IP: n.IP, Port: 22, User: "root"}
+		nc := Cred{Name: n.Name, IP: n.IP, Port: 22, User: "root", GroupID: n.GroupID}
 		if c != nil {
 			nc = *c // 用户、端口、指纹、原 IP 都沿用
 			nc.Name = n.Name
+			nc.GroupID = n.GroupID
 			if nc.Port <= 0 {
 				nc.Port = 22
 			}
@@ -1013,7 +1043,7 @@ func (a *API) updateNodes(w http.ResponseWriter, r *http.Request) {
 				// 换了密码也不影响这一台。
 				if saved, e := a.store.SaveCred(Cred{
 					Name: n.Name, IP: n.IP, Port: cred.Port, User: cred.User,
-					Password: cred.Password, HostKey: fp,
+					Password: cred.Password, HostKey: fp, GroupID: n.GroupID,
 				}); e != nil {
 					log.Printf("记住节点凭据失败 node %d: %v", n.ID, e)
 				} else if saved.ID > 0 && n.CredID != saved.ID {
@@ -1180,6 +1210,7 @@ func (a *API) listServers(w http.ResponseWriter, r *http.Request) {
 			"ip":           c.IP,
 			"port":         c.Port,
 			"user":         c.User,
+			"group_id":     c.GroupID,
 			"used_at":      c.UsedAt,
 			"has_password": c.Password != "",
 		})
@@ -1238,20 +1269,21 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 		in.User = "root"
 	}
 
-	// 密码：先看这台机器记过的（每台各存各的）；没记过就用最近填过的那一次。
-	// 第一次加一台密码栏留空：拿上次填的当默认值，连上之后这台会单独记住。
+	// 密码：先看这台机器记过的（每台各存各的）；没记过就在**本分组**里
+	// 找最近填过的那个。分组之间互不串：阿里云一个密码、AWS 另一个。
 	old := a.store.CredByIP(in.IP)
 	if in.Password == "" {
 		switch {
 		case old != nil && old.Password != "":
 			in.Password = old.Password
-		case a.store.LastCred() != nil:
-			last := a.store.LastCred()
-			in.Password = last.Password
-			log.Printf("远程安装: 复用记住的 SSH 密码（上次用在 %s）", last.IP)
 		default:
-			writeJSON(w, 400, map[string]string{"error": "第一次用要填一次 SSH 密码，之后每台服务器会各自记住"})
-			return
+			if last := a.store.LastCredInGroup(in.GroupID); last != nil && last.Password != "" {
+				in.Password = last.Password
+				log.Printf("远程安装: 复用本组记住的 SSH 密码（上次用在 %s）", last.IP)
+			} else {
+				writeJSON(w, 400, map[string]string{"error": "这个分组还没填过 SSH 密码，第一次用要填一次；之后本组每台各自记住"})
+				return
+			}
 		}
 	}
 
@@ -1327,12 +1359,24 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 				order = x.SortOrder + 1
 			}
 		}
+		// 计费口径：没填就跟分组默认
+		bm := strings.TrimSpace(in.BillMode)
+		if bm == "" {
+			bm = grp.BillMode
+		}
+		if bm == "" {
+			bm = "tx"
+		}
+		if !validBillMode(bm) {
+			writeJSON(w, 400, map[string]string{"error": "计费口径只能是 tx（出站）/ rx（入站）/ both（双向）"})
+			return
+		}
 		created, err := a.store.CreateNode(Node{
 			GroupID:    in.GroupID,
 			Name:       name,
 			IP:         in.IP,
 			Iface:      in.Iface,
-			BillMode:   in.BillMode,
+			BillMode:   bm,
 			QuotaBytes:    sw,
 			ShutdownBytes: sd,
 			SortOrder:     order,
@@ -1365,6 +1409,7 @@ func (a *API) installServer(w http.ResponseWriter, r *http.Request) {
 	if saved, err := a.store.SaveCred(Cred{
 		Name: name, IP: in.IP, Port: in.SSHPort,
 		User: in.User, Password: in.Password, HostKey: fp,
+		GroupID: in.GroupID,
 	}); err != nil {
 		log.Printf("保存凭据失败: %v", err)
 	} else if saved.ID > 0 && n.CredID != saved.ID {

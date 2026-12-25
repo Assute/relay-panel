@@ -59,9 +59,10 @@ func dialSSH(t sshTarget) (*ssh.Client, string, error) {
 //
 //  1. 节点上记的 CredID —— 最准，换了 IP 也能找回自己那一条
 //  2. 当前 IP —— 没记 CredID 的老节点，IP 没变就靠这个
-//  3. 最近用过的那份密码 —— 还没单独记过的机器，先拿最后填的试
+//  3. 这个分组最近用过的那份密码 —— 还没单独记过的机器，先拿本组上次填的试
 //
-// 每台服务器连上之后都会在自己的记录里存一份密码，所以第 3 步只会在
+// 第 3 步只在本分组里找：阿里云和 AWS 的密码可以不一样，不能互相串。
+// 每台服务器连上之后都会在自己的记录里存一份密码，所以这一步只会在
 // 「刚加进来、还没成功过」的机器上用到。
 func pickCredFrom(st *Store, n *Node) *Cred {
 	if c := st.CredByID(n.CredID); c != nil && c.Password != "" {
@@ -70,7 +71,10 @@ func pickCredFrom(st *Store, n *Node) *Cred {
 	if c := st.CredByIP(n.IP); c != nil && c.Password != "" {
 		return c
 	}
-	return st.LastCred()
+	if c := st.LastCredInGroup(n.GroupID); c != nil && c.Password != "" {
+		return c
+	}
+	return nil
 }
 
 // sshTargetFor 用选中的凭据组出登录这台服务器的参数。

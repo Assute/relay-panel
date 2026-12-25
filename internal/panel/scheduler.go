@@ -430,7 +430,7 @@ func (s *Scheduler) poweroff(n *Node, g *Group, lim int64) {
 	// 连上了就把这台的密码/指纹记到自己名下（指纹变了多半是重装过）
 	if saved, e := s.store.SaveCred(Cred{
 		Name: n.Name, IP: n.IP, Port: cred.Port, User: cred.User,
-		Password: cred.Password, HostKey: fp,
+		Password: cred.Password, HostKey: fp, GroupID: n.GroupID,
 	}); e == nil && saved.ID > 0 && n.CredID != saved.ID {
 		s.store.SetNodeCredID(n.ID, saved.ID)
 	}

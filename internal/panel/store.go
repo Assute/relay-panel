@@ -42,7 +42,9 @@ type Group struct {
 	// 分组里填的就是「以后新加的节点一开始用多少」，不是这个组的总量。
 	SwitchBytes   int64 `json:"switch_bytes"`
 	ShutdownBytes int64 `json:"shutdown_bytes"`
-	ProbePort     int   `json:"probe_port"` // 探活端口
+	// BillMode 建节点 / 添加服务器时的默认计费口径：tx 出站 / rx 入站 / both 双向。
+	BillMode  string `json:"bill_mode"`
+	ProbePort int    `json:"probe_port"` // 探活端口
 
 	// ProbeTarget 分组级的连通性探测目标（host:port），该组所有节点默认探这个。
 	// 填一个境内地址就能当「IP 是否被墙」的探针：被封的 IP 到境内通常双向不通。
@@ -246,7 +248,10 @@ type Cred struct {
 	// HostKey 首次连接时记下的主机指纹。之后指纹变了就拒绝连接，
 	// 防止中途被换成另一台机器把密码骗走。
 	HostKey string `json:"host_key"`
-	UsedAt  int64  `json:"used_at"`
+	// GroupID 这台服务器属于哪个分组。密码按分组各记各的：
+	// 「密码栏留空先用上次填的」只在同一组里找，不串到别的组。
+	GroupID int64 `json:"group_id"`
+	UsedAt  int64 `json:"used_at"`
 }
 
 type Store struct {
@@ -286,7 +291,15 @@ func OpenStore(path string) (*Store, error) {
 		if err := json.Unmarshal(b, &s.db); err != nil {
 			return nil, err
 		}
-		if s.migrateCreds(b) {
+		changed := s.migrateCreds(b)
+		// 老分组没有默认计费口径：补成 tx，免得界面上空着
+		for i := range s.db.Groups {
+			if s.db.Groups[i].BillMode == "" {
+				s.db.Groups[i].BillMode = "tx"
+				changed = true
+			}
+		}
+		if changed {
 			// 迁移完立刻落盘：不留旧结构在文件里，也免得每次启动重算一遍
 			s.mu.Lock()
 			err := s.save()
@@ -299,85 +312,122 @@ func OpenStore(path string) (*Store, error) {
 	return s, nil
 }
 
-// migrateCreds 把「一份密码全服务器共用」时代的数据，展开成每台服务器一条。
+// migrateCreds 处理两种历史数据：
 //
-// 那一版存的是 creds: [{id,port,user,password,used_at}]（没有 ip）外加一张
-// host_keys: {ip: 指纹}。现在恢复成按台保存：每台自己的密码和指纹。
-// 展开时每台的密码先沿用那份全局密码（当时能连上靠的就是它），
-// 以后哪台改了密码，只动那一台的记录。
+//  1. 「一份密码全服务器共用」时代：creds 里的记录没有 ip，另有一张
+//     host_keys: {ip: 指纹}。展开成每台一条——每台的密码先沿用那份全局密码，
+//     以后哪台改了只动那一台；指纹取 host_keys，名字取节点名。
+//  2. 更早的「按台存但没有分组」：凭据没有 group_id，用节点 IP 反查它
+//     属于哪个分组补上，这样分组的「上次密码」才找得对。
 //
-// 本来就是按台存的数据（creds 都带 ip、也没有 host_keys）不用迁移。
+// 本来就是最新结构的数据不动。返回是否改动过（改了就落盘）。
 func (s *Store) migrateCreds(raw []byte) bool {
 	var old struct {
 		Creds    []Cred            `json:"creds"`
 		HostKeys map[string]string `json:"host_keys"`
 		Nodes    []struct {
-			Name string `json:"name"`
-			IP   string `json:"ip"`
+			Name    string `json:"name"`
+			IP      string `json:"ip"`
+			GroupID int64  `json:"group_id"`
 		} `json:"nodes"`
 	}
 	if json.Unmarshal(raw, &old) != nil {
 		return false
 	}
+	changed := false
+
 	global := false
 	for _, c := range s.db.Creds {
 		if c.IP == "" {
 			global = true
 		}
 	}
-	if !global && len(old.HostKeys) == 0 {
-		return false
-	}
+	if global || len(old.HostKeys) > 0 {
+		// 模板：最后用过的那条全局密码
+		var tpl *Cred
+		for i := range s.db.Creds {
+			c := &s.db.Creds[i]
+			if c.IP == "" && c.Password != "" {
+				if tpl == nil || c.UsedAt >= tpl.UsedAt {
+					tpl = c
+				}
+			}
+		}
 
-	// 模板：最后用过的那条全局密码
-	var tpl *Cred
-	for i := range s.db.Creds {
-		c := &s.db.Creds[i]
-		if c.IP == "" && c.Password != "" {
-			if tpl == nil || c.UsedAt >= tpl.UsedAt {
-				tpl = c
-			}
-		}
-	}
-
-	out := make([]Cred, 0, len(s.db.Creds)+len(old.HostKeys)+len(old.Nodes))
-	seen := map[string]bool{}
-	for _, c := range s.db.Creds {
-		if c.IP == "" {
-			continue
-		}
-		out = append(out, c)
-		seen[c.IP] = true
-	}
-	if tpl != nil {
-		add := func(ip, name, hk string) {
-			if ip == "" || seen[ip] {
-				return
-			}
-			seen[ip] = true
-			if name == "" {
-				name = ip
-			}
-			out = append(out, Cred{
-				ID: s.nextID(), Name: name, IP: ip,
-				Port: tpl.Port, User: tpl.User, Password: tpl.Password,
-				HostKey: hk, UsedAt: tpl.UsedAt,
-			})
-		}
-		// 节点上的机器：名字从节点拿，指纹从 host_keys 对
+		// 节点 IP -> 分组，用来给展开出来的凭据找对分组
+		grpOf := map[string]int64{}
 		for _, n := range old.Nodes {
-			if n.IP == "" {
+			if n.IP != "" {
+				if _, seen := grpOf[n.IP]; !seen {
+					grpOf[n.IP] = n.GroupID
+				}
+			}
+		}
+
+		out := make([]Cred, 0, len(s.db.Creds)+len(old.HostKeys)+len(old.Nodes))
+		seen := map[string]bool{}
+		for _, c := range s.db.Creds {
+			if c.IP == "" {
 				continue
 			}
-			add(n.IP, n.Name, old.HostKeys[n.IP])
+			if c.GroupID == 0 {
+				if gid, ok := grpOf[c.IP]; ok {
+					c.GroupID = gid
+				}
+			}
+			out = append(out, c)
+			seen[c.IP] = true
 		}
-		// 只留了指纹、节点已删的机器也保留一条（以后加回来还能连）
-		for ip, hk := range old.HostKeys {
-			add(ip, "", hk)
+		if tpl != nil {
+			add := func(ip, name, hk string) {
+				if ip == "" || seen[ip] {
+					return
+				}
+				seen[ip] = true
+				if name == "" {
+					name = ip
+				}
+				out = append(out, Cred{
+					ID: s.nextID(), Name: name, IP: ip,
+					Port: tpl.Port, User: tpl.User, Password: tpl.Password,
+					HostKey: hk, GroupID: grpOf[ip], UsedAt: tpl.UsedAt,
+				})
+			}
+			for _, n := range old.Nodes {
+				if n.IP == "" {
+					continue
+				}
+				add(n.IP, n.Name, old.HostKeys[n.IP])
+			}
+			for ip, hk := range old.HostKeys {
+				add(ip, "", hk)
+			}
+		}
+		s.db.Creds = out
+		changed = true
+	}
+
+	// 老的按台凭据没有分组：用节点 IP 反查补上
+	if len(s.db.Creds) > 0 {
+		grpOf := map[string]int64{}
+		for _, n := range s.db.Nodes {
+			if n.IP != "" {
+				if _, ok := grpOf[n.IP]; !ok {
+					grpOf[n.IP] = n.GroupID
+				}
+			}
+		}
+		for i := range s.db.Creds {
+			if s.db.Creds[i].GroupID != 0 {
+				continue
+			}
+			if gid, ok := grpOf[s.db.Creds[i].IP]; ok && gid != 0 {
+				s.db.Creds[i].GroupID = gid
+				changed = true
+			}
 		}
 	}
-	s.db.Creds = out
-	return true
+	return changed
 }
 
 // save 调用方必须已持锁
@@ -567,6 +617,9 @@ func (s *Store) CreateGroup(g Group) (Group, error) {
 	if g.ShutdownBytes <= 0 {
 		g.ShutdownBytes = DefaultShutdownGB * gib
 	}
+	if g.BillMode == "" {
+		g.BillMode = "tx"
+	}
 	s.db.Groups = append(s.db.Groups, g)
 	return g, s.save()
 }
@@ -615,6 +668,11 @@ func (s *Store) DeleteGroup(id int64) error {
 	}
 	s.db.Rules = fr
 	return s.save()
+}
+
+// validBillMode 计费口径只认这三个：出站 / 入站 / 双向
+func validBillMode(m string) bool {
+	return m == "tx" || m == "rx" || m == "both"
 }
 
 func (s *Store) CreateNode(n Node) (Node, error) {
@@ -860,6 +918,28 @@ func (s *Store) LastCred() *Cred {
 		if best == nil || s.db.Creds[i].UsedAt >= best.UsedAt {
 			c := s.db.Creds[i]
 			best = &c
+		}
+	}
+	return best
+}
+
+// LastCredInGroup 这个分组里最近填过的那条带密码凭据。
+//
+// 「添加时密码栏留空先拿上次填的试」只在本分组里找：阿里云那批服务器
+// 一个密码、AWS 另一个，互不串。组里还没有任何密码就返回 nil，
+// 让调用方要用户填一次。
+func (s *Store) LastCredInGroup(groupID int64) *Cred {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var best *Cred
+	for i := range s.db.Creds {
+		c := &s.db.Creds[i]
+		if c.GroupID != groupID || c.Password == "" {
+			continue
+		}
+		if best == nil || c.UsedAt >= best.UsedAt {
+			cp := *c
+			best = &cp
 		}
 	}
 	return best
